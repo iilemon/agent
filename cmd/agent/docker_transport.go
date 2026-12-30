@@ -29,7 +29,11 @@ func (o dockerOffer) context(ctx context.Context) context.Context {
 		return ctx
 	}
 	if dockerDeltaAccepted(o.header) {
-		return discoveryOffer(ctx, o.socket)
+		ctx = discoveryOffer(ctx, o.socket)
+		if controlEnabled(o) {
+			ctx = metadata.AppendToOutgoingContext(ctx, "nezha-docker-control", "1")
+		}
+		return ctx
 	}
 	return metadata.AppendToOutgoingContext(ctx, dockerCapability, "1")
 }
@@ -48,7 +52,13 @@ func (o dockerOffer) bind(s *connectionSession, stream pb.NezhaService_RequestTa
 	alerts := o.header.Get("nezha-docker-alerts")
 	network := o.header.Get("nezha-docker-network")
 	d := &dockerSession{alerts: len(alerts) == 1 && alerts[0] == "1", network: len(network) == 1 && network[0] == "1", signals: signalsAccepted(o.header), compact: compactAccepted(o.header), resync: make(chan struct{}, 1)}
+	if controlEnabled(o) {
+		d.ops = make(chan string, 1)
+	}
 	tasks := s.bindRequestTask(&dockerStream{stream, d})
+	if d.ops != nil {
+		s.startDaemon(func() { d.manage(tasks, o) })
+	}
 	s.startDaemon(func() { d.run(tasks, o.socket) })
 	return tasks
 }
@@ -61,6 +71,15 @@ type dockerStream struct {
 func (s *dockerStream) Recv() (*pb.Task, error) {
 	for {
 		task, err := s.NezhaService_RequestTaskClient.Recv()
+		if err == nil && task.GetType() == controlType && task.GetId() == 0 {
+			if len(task.GetData()) <= 2048 {
+				select {
+				case s.state.ops <- task.GetData():
+				default:
+				}
+			}
+			continue
+		}
 		if err != nil || task.GetType() != dockerReportV2 || task.GetId() != 0 || task.GetData() != "" {
 			return task, err
 		}

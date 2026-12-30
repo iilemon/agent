@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"time"
 
@@ -24,7 +25,16 @@ func discoverySocket() string {
 	if socket, ok := os.LookupEnv("NDM_DOCKER_PROXY"); ok {
 		return socket
 	}
-	return os.Getenv("NDM_DOCKER_SOCKET")
+	if socket, ok := os.LookupEnv("NDM_DOCKER_SOCKET"); ok {
+		return socket
+	}
+	if runtime.GOOS == "linux" {
+		const local = "/var/run/docker.sock"
+		if st, err := os.Stat(local); err == nil && st.Mode()&os.ModeSocket != 0 {
+			return local
+		}
+	}
+	return ""
 }
 
 func discoveryOffer(ctx context.Context, socket string) context.Context {

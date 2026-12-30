@@ -36,6 +36,7 @@ type dockerSession struct {
 
 	compact bool
 
+	ops    chan string
 	resync chan struct{}
 	pulse  atomic.Pointer[dockerPulse]
 }
@@ -129,7 +130,7 @@ func (s *dockerSender) sample(rows []dockerdiscovery.Container, now time.Time, f
 			for _, r := range rows {
 				prev, found := byID[r.ID]
 				if prev != r {
-					if s.compact && found && prev.Image == r.Image && prev.Created == r.Created && prev.Started == r.Started && prev.Mode == r.Mode && prev.Ports == r.Ports && prev.Crash == r.Crash && prev.Restarts == r.Restarts {
+					if s.compact && found && prev.Image == r.Image && prev.Created == r.Created && prev.Started == r.Started && prev.Mode == r.Mode && prev.Compose == r.Compose && prev.Ports == r.Ports && prev.Crash == r.Crash && prev.Restarts == r.Restarts {
 						if frame.Edit == nil {
 							frame.Edit = make(map[string]dockerEdit)
 						}

@@ -23,6 +23,7 @@ var ErrEngine = errors.New("engine socket unavailable")
 var errSocket = errors.New("collector socket unavailable")
 
 type Container struct {
+	Compose  bool   `json:"compose"`
 	Crash    bool   `json:"crash,omitempty"`
 	Restarts string `json:"restarts,omitempty"`
 	Mode     string `json:"network_mode,omitempty"`
@@ -106,6 +107,11 @@ func decode(body io.Reader) ([]Container, error) {
 		Created                  int64
 		ID, Image, State, Status string
 
+		Compose bool
+		Labels  struct {
+			Project string `json:"com.docker.compose.project"`
+			Service string `json:"com.docker.compose.service"`
+		}
 		Names      []string
 		Ports      json.RawMessage
 		HostConfig struct{ NetworkMode string }
@@ -124,7 +130,7 @@ func decode(body io.Reader) ([]Container, error) {
 			return nil, errUnavailable
 		}
 		ids[row.ID], names[name] = true, true
-		c := Container{Mode: mode(row.HostConfig.NetworkMode), Ports: bindings(row.Ports), ID: row.ID, Name: name, Image: row.Image, State: row.State}
+		c := Container{Compose: row.Compose || row.Labels.Project != "" || row.Labels.Service != "", Mode: mode(row.HostConfig.NetworkMode), Ports: bindings(row.Ports), ID: row.ID, Name: name, Image: row.Image, State: row.State}
 		if row.Created > 0 && row.Created <= 253402300799 {
 			c.Created = row.Created
 		}
