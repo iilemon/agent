@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -53,5 +55,32 @@ func TestDockerStreamFallback(t *testing.T) {
 		if o.context(ctx) != ctx || o.bind(new(connectionSession), f).stream != f {
 			t.Fatal("unknown peer wrapped")
 		}
+	}
+}
+
+func TestDockerAutomaticReadAndWriteSeparation(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip()
+	}
+	old := runtimeConfigSnapshot.Load()
+	defer runtimeConfigSnapshot.Store(old)
+	publishRuntimeConfig(model.AgentConfig{})
+	t.Setenv("NDM_DOCKER_PROXY", "")
+	t.Setenv("NDM_DOCKER_SOCKET", "/tmp/lab.sock")
+	o := dockerOffer{socket: "/tmp/lab.sock", header: metadata.Pairs("nezha-docker-control", "1")}
+	if controlEnabled(o) || discoverySocket() != "" {
+		t.Fatal("proxy bypass")
+	}
+	os.Unsetenv("NDM_DOCKER_PROXY")
+	if !controlEnabled(o) {
+		t.Fatal("missing capability")
+	}
+	publishRuntimeConfig(model.AgentConfig{DisableCommandExecute: true})
+	if controlEnabled(o) || discoverySocket() != o.socket {
+		t.Fatal("disabled commands must keep discovery")
+	}
+	t.Setenv("NDM_DOCKER_SOCKET", "tcp://localhost:2375")
+	if discoveryAccepted(metadata.Pairs(dockerCapability, "1"), discoverySocket()) {
+		t.Fatal("remote socket")
 	}
 }

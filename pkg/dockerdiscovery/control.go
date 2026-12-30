@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -158,6 +159,11 @@ func (c *Controller) Handle(ctx context.Context, socket, raw string, allowed fun
 	}
 	defer mutation.Unlock()
 	token := in.Token
+	if token != "" && in.Action == "delete" && in.Confirm != in.Name {
+		c.plan = nil
+		return done()
+	}
+	in.Confirm = ""
 	in.Token = ""
 	plan := c.plan
 	c.plan = nil
@@ -176,7 +182,7 @@ func (c *Controller) Handle(ctx context.Context, socket, raw string, allowed fun
 	if !x.prepare(e) {
 		return done()
 	}
-	spec, _ := json.Marshal([]any{x.info.ID, x.info.Created, x.info.Image, x.info.Name, x.info.State, x.raw["Config"], x.raw["HostConfig"], x.raw["Mounts"], x.file})
+	spec, _ := json.Marshal([]any{x.info.ID, x.info.Created, x.info.Image, x.info.Name, x.info.State, x.raw["Config"], x.raw["HostConfig"], x.raw["Mounts"], x.info.NetworkSettings})
 	fingerprint := sha256.Sum256(append(spec, x.file.content()...))
 	if token == "" {
 		var b [16]byte
@@ -214,6 +220,9 @@ func (x *change) prepare(e engine) bool {
 		return false
 	}
 	h := r.HostConfig
+	if r.Config.StopSignal != "" && r.Config.StopSignal != "SIGTERM" && r.Config.StopSignal != "15" {
+		return false
+	}
 	if h.AutoRemove || h.Privileged || h.PidMode != "" || h.UTSMode != "" || h.IpcMode == "host" || strings.HasPrefix(h.IpcMode, "container:") || h.NetworkMode == "host" || strings.HasPrefix(h.NetworkMode, "container:") || len(h.Binds)+len(h.CapAdd)+len(h.Devices)+len(h.DeviceRequests)+len(h.VolumesFrom)+len(h.Links) > 0 {
 		return false
 	}
@@ -271,6 +280,10 @@ func (x *change) prepare(e engine) bool {
 		x.original["RestartPolicy"] = h.RestartPolicy
 		x.updated["RestartPolicy"] = policy{Name: x.Value}
 	case "cpu":
+		var limits struct{ CpuCfsQuota, CpuCfsPeriod bool }
+		if !e.call("GET", "/info", nil, &limits) || !limits.CpuCfsQuota || !limits.CpuCfsPeriod || h.NanoCpus == 0 {
+			return false
+		}
 		if n < 10 || n > 64000 || h.CpuPeriod != 0 || h.CpuQuota != 0 || h.NanoCpus%1000000 != 0 {
 			return false
 		}
@@ -278,6 +291,10 @@ func (x *change) prepare(e engine) bool {
 		x.original["NanoCpus"] = h.NanoCpus
 		x.updated["NanoCpus"] = n * 1000000
 	case "memory":
+		var limits struct{ MemoryLimit bool }
+		if !e.call("GET", "/info", nil, &limits) || !limits.MemoryLimit {
+			return false
+		}
 		if n < 64 || n > 1048576 || h.Memory%1048576 != 0 || h.MemoryReservation > n*1048576 || h.MemorySwap > 0 && h.MemorySwap < n*1048576 || h.Memory == 0 {
 			return false
 		}
@@ -286,7 +303,7 @@ func (x *change) prepare(e engine) bool {
 		x.original["Memory"] = h.Memory
 		x.updated["Memory"] = n * 1048576
 	case "port":
-		if !running || !h.ReadonlyRootfs || len(r.Mounts)+len(h.Mounts)+len(h.Tmpfs)+len(r.Config.Volumes) > 0 || h.PublishAllPorts || len(h.PortBindings) != 1 || n < 1024 || n > 65535 || x.Old < 1 || x.Old > 65535 || len(r.NetworkSettings.Networks) != 1 || h.NetworkMode != "bridge" && h.NetworkMode != "default" {
+		if !running || !h.ReadonlyRootfs || len(h.SecurityOpt) > 0 || h.Runtime != "" && h.Runtime != "runc" || !strings.HasPrefix(r.Image, "sha256:") || !validID(strings.TrimPrefix(r.Image, "sha256:")) || len(r.Mounts)+len(h.Mounts)+len(h.Tmpfs)+len(r.Config.Volumes) > 0 || h.PublishAllPorts || len(h.PortBindings) != 1 || n < 1024 || n > 65535 || x.Old < 1 || x.Old > 65535 || len(r.NetworkSettings.Networks) != 1 || h.NetworkMode != "bridge" && h.NetworkMode != "default" {
 			return false
 		}
 		for name, net := range r.NetworkSettings.Networks {
@@ -357,9 +374,9 @@ func (e engine) verify(id, name string, live bool, update map[string]any) bool {
 	}
 	return false
 }
-func (e engine) remove(id string) bool {
+func (e engine) remove(id, name string) bool {
 	r, _, ok := e.inspect(id)
-	if !ok || r.State.Status != "exited" && r.State.Status != "created" {
+	if !ok || r.Name != "/"+name || r.State.Status != "exited" && r.State.Status != "created" {
 		return false
 	}
 	return e.call("DELETE", "/containers/"+id+"?force=0&v=0", nil, nil)
@@ -373,7 +390,7 @@ func (x *change) apply(e engine) string {
 	running := x.info.State.Status == "running"
 	switch x.Action {
 	case "delete":
-		if e.remove(id) {
+		if e.remove(id, x.Name) {
 			return "done"
 		}
 		return "uncertain"
@@ -389,6 +406,9 @@ func (x *change) apply(e engine) string {
 		}
 		return "uncertain"
 	}
+	if !e.allowed() {
+		return "refused"
+	}
 	if x.file != nil && !x.file.swap(false) {
 		return "conflict"
 	}
@@ -400,7 +420,10 @@ func (x *change) apply(e engine) string {
 	} else if e.update(id, x.original) && e.verify(id, x.Name, running, x.original) {
 		result = "reverted"
 	}
-	if x.file != nil && result != "done" && !x.file.swap(true) {
+	if x.file != nil && result == "done" && !x.file.matches(x.file.after) {
+		return "uncertain"
+	}
+	if x.file != nil && result != "done" && (!x.file.swap(true) || !x.file.matches(x.file.before)) {
 		return "uncertain"
 	}
 	return result
@@ -430,8 +453,12 @@ func (x *change) replace(e engine) string {
 	if renamed && e.call("POST", "/containers/create?name="+url.QueryEscape(x.Name), config, &next) && validID(next.ID) {
 		if len(next.Warnings) == 0 && e.action(next.ID, "start") && e.verify(next.ID, x.Name, true, nil) {
 			r, _, ok := e.inspect(next.ID)
-			if ok && r.Image == x.info.Image && reflect.DeepEqual(r.HostConfig.PortBindings, pins) && e.remove(x.ID) {
-				return "done"
+			if ok && r.Image == x.info.Image && reflect.DeepEqual(r.HostConfig.PortBindings, pins) && r.HostConfig.ReadonlyRootfs && r.HostConfig.NetworkMode == x.info.HostConfig.NetworkMode {
+				if e.remove(x.ID, backup) {
+					return "done"
+				}
+				// Do not destroy a verified replacement after an ambiguous DELETE.
+				return "uncertain"
 			}
 		}
 		r, _, ok := e.inspect(next.ID)
@@ -441,7 +468,7 @@ func (x *change) replace(e engine) string {
 		if r.State.Status == "running" && !e.action(next.ID, "stop?t=-1") {
 			return "uncertain"
 		}
-		if !e.remove(next.ID) {
+		if !e.remove(next.ID, x.Name) {
 			return "uncertain"
 		}
 	}
@@ -449,4 +476,9 @@ func (x *change) replace(e engine) string {
 		return "reverted"
 	}
 	return "uncertain"
+}
+
+func (f *projectFile) matches(content []byte) bool {
+	data, err := os.ReadFile(f.path)
+	return err == nil && bytes.Equal(data, content)
 }
