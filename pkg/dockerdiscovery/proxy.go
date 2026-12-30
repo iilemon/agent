@@ -2,14 +2,11 @@ package dockerdiscovery
 
 import (
 	"bufio"
-
 	"encoding/json"
 	"net/http"
 	"net/url"
 	"path/filepath"
-
 	"strings"
-
 	"time"
 )
 
@@ -17,8 +14,7 @@ import (
 // from fixed paths and filters.
 type proxy struct {
 	socket string
-
-	slots chan struct{}
+	slots  chan struct{}
 }
 
 var eventPath = "/events?filters=" + url.QueryEscape(`{"type":["container"]}`)
@@ -70,7 +66,6 @@ func (p *proxy) containers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := make([]summary, len(rows))
-
 	for i, row := range rows {
 		v := summary{Created: row.Created, ID: row.ID, Names: [1]string{"/" + row.Name}, Image: row.Image, State: row.State}
 		switch row.Health {

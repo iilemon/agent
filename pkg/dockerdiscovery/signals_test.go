@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDockerSignals(t *testing.T) {
@@ -11,7 +12,7 @@ func TestDockerSignals(t *testing.T) {
 	id := strings.Repeat("a", 64)
 	rows := []Container{{ID: id, State: "exited"}}
 	send := func(action string, n int) {
-		s.observe([]byte(fmt.Sprintf(`{"Type":"container","Actor":{"ID":"%s"},"Action":"%s","timeNano":%d}`, id, action, n)))
+		s.observeAt([]byte(fmt.Sprintf(`{"Type":"container","Actor":{"ID":"%s"},"Action":"%s","timeNano":%d}`, id, action, n)), time.Unix(0, int64(n)))
 		s.Apply(rows)
 	}
 	send("start", 1000000000)

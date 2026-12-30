@@ -67,3 +67,22 @@ func TestDockerRedirect(t *testing.T) {
 		t.Fatal("accepted redirect")
 	}
 }
+
+func TestDockerFieldLimits(t *testing.T) {
+	for _, v := range []struct {
+		key string
+		n   int
+		ok  bool
+	}{
+		{strings.Repeat("a", 64), 63, false}, {strings.Repeat("a", 64), 65, false},
+		{"api", 255, true}, {"api", 256, false}, {"repo/api:v1", 512, true}, {"repo/api:v1", 513, false},
+	} {
+		_, err := decode(strings.NewReader("[" + strings.Replace(row, v.key, strings.Repeat("x", v.n), 1) + "]"))
+		if (err == nil) != v.ok {
+			t.Fatal(v, err)
+		}
+	}
+	if validID(strings.Repeat("a", 63)) || validID(strings.Repeat("a", 65)) {
+		t.Fatal("wrong ID length")
+	}
+}

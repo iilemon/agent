@@ -62,10 +62,11 @@ type dockerEdit struct {
 	Health string `json:"h,omitempty"`
 }
 type dockerFrame struct {
-	Edit   map[string]dockerEdit        `json:"edit,omitempty"`
-	Full   *[]dockerdiscovery.Container `json:"full,omitempty"`
-	Upsert []dockerdiscovery.Container  `json:"upsert,omitempty"`
-	Remove []string                     `json:"remove,omitempty"`
+	Sampled int64                        `json:"sampled,omitempty"`
+	Edit    map[string]dockerEdit        `json:"edit,omitempty"`
+	Full    *[]dockerdiscovery.Container `json:"full,omitempty"`
+	Upsert  []dockerdiscovery.Container  `json:"upsert,omitempty"`
+	Remove  []string                     `json:"remove,omitempty"`
 }
 
 type dockerSender struct {
@@ -90,7 +91,6 @@ func packImages(rows []dockerdiscovery.Container) *[]dockerdiscovery.Container {
 				copied = true
 			}
 			out[i].Image = "^" + strconv.Itoa(j)
-
 		} else {
 			seen[k] = i
 		}
@@ -135,9 +135,19 @@ func (s *dockerSender) sample(rows []dockerdiscovery.Container, now time.Time, f
 		if s.compact && len(frame.Upsert) > 1 {
 			frame.Upsert = *packImages(frame.Upsert)
 		}
+		// Include a clock reference only in reports carrying observed starts.
+		for _, row := range rows {
+			if row.Started != 0 {
+				frame.Sampled = now.Unix()
+				if frame.Full == nil && len(frame.Remove)+len(frame.Upsert)+len(frame.Edit) == 0 {
+					frame.Full = &rows
+				}
+				break
+			}
+		}
 		data, _ = json.Marshal(frame)
 		if len(data) > 512<<10 {
-			frame = dockerFrame{Full: &rows}
+			frame = dockerFrame{Full: &rows, Sampled: frame.Sampled}
 			data, _ = json.Marshal(frame)
 		}
 	}
