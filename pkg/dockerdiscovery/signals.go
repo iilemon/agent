@@ -25,8 +25,11 @@ type signalState struct {
 	last                     int64
 }
 type Signals struct {
-	mu   sync.Mutex
-	byID map[string]signalState
+	mu        sync.Mutex
+	byID      map[string]signalState
+	connected bool
+	starts    map[string]*startEntry
+	blocked   time.Time
 }
 
 func (s *Signals) observe(line []byte) {
@@ -49,7 +52,11 @@ func (s *Signals) observeAt(line []byte, now time.Time) {
 	// Never carry evidence through an ambiguous lifecycle event.
 	if !validID(id) {
 		s.byID = nil
+		s.starts = nil
 		return
+	}
+	if e.Action != "oom" {
+		delete(s.starts, id)
 	}
 	if age := now.Sub(time.Unix(0, e.TimeNano)); e.TimeNano <= 0 || age < -time.Second || age > 30*time.Second {
 		delete(s.byID, id)
@@ -101,11 +108,21 @@ func (s *Signals) observeAt(line []byte, now time.Time) {
 	v.last = e.TimeNano
 	s.byID[id] = v
 }
-func (s *Signals) disconnected() { s.mu.Lock(); defer s.mu.Unlock(); s.byID = nil }
+func (s *Signals) subscribed() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.connected = true
+}
+
+func (s *Signals) disconnected() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.byID, s.starts, s.connected = nil, nil, false
+}
 func (s *Signals) Apply(rows []Container) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.byID) == 0 {
+	if len(s.byID) == 0 && len(s.starts) == 0 {
 		for i := range rows {
 			rows[i].Started = 0
 			rows[i].Crash = false
@@ -120,7 +137,10 @@ func (s *Signals) Apply(rows []Container) {
 		rows[i].Started = 0
 		rows[i].Crash = v.crash && (r.State == "exited" || r.State == "dead")
 		rows[i].Restarts = v.restarts
-		if r.State == "running" && v.started >= r.Created {
+		if e := s.starts[r.ID]; r.State == "running" && e != nil && e.started >= r.Created {
+			rows[i].Started = e.started
+		}
+		if r.State == "running" && v.started > 0 && v.started >= r.Created && v.started <= time.Now().Unix() {
 			rows[i].Started = v.started
 		} else if v.started != 0 {
 			v.started = 0

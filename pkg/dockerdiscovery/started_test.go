@@ -1,0 +1,202 @@
+package dockerdiscovery
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func startSocket(t *testing.T, h http.Handler) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "sock")
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &http.Server{Handler: h}
+	go s.Serve(l)
+	t.Cleanup(func() { s.Close() })
+	return path
+}
+
+func startDoc(id string, stamp int64) string {
+	return fmt.Sprintf(`{"Id":%q,"State":{"Running":true,"Status":"running","StartedAt":%q},"Config":{"Env":["PRIVATE"]},"Mounts":[{"Source":"PRIVATE"}]}`, id, time.Unix(stamp, 123456789).UTC().Format(time.RFC3339Nano))
+}
+
+func TestDockerStartProxyAndValidation(t *testing.T) {
+	id := strings.Repeat("a", 64)
+	var calls atomic.Int32
+	var data atomic.Value
+	data.Store(startDoc(id, 200))
+	raw := startSocket(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Method != "GET" || r.RequestURI != "/containers/"+id+"/json" || r.Header.Get("Cookie") != "" {
+			t.Error("forwarded request")
+		}
+		fmt.Fprint(w, data.Load())
+	}))
+	h := Proxy(raw)
+	proxy := startSocket(t, h)
+	check := func(method, path string, status int, want string) {
+		r := httptest.NewRequest(method, path, nil)
+		r.Host = "docker"
+		r.Header.Set("Cookie", "PRIVATE")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != status || w.Body.String() != want || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("%d %s", w.Code, w.Body.String())
+		}
+	}
+	for _, path := range []string{"/containers/" + id + "/json", startPath + "name", startPath + id[:12], startPath + id + "?", startPath + id + "/json", startPath + "%61" + id[1:], startPath + strings.ToUpper(id)} {
+		check("GET", path, 403, "")
+	}
+	check("POST", startPath+id, 403, "")
+	if calls.Load() != 0 {
+		t.Fatal("blocked request reached engine")
+	}
+	check("GET", startPath+id, 200, "200\n")
+	v, _ := readStart(t.Context(), proxy, id, true)
+	if v != 200 {
+		t.Fatal(v)
+	}
+	doc := startDoc(id, 200)
+	for _, bad := range []string{startDoc(strings.Repeat("b", 64), 200), startDoc(id, 0), startDoc(id, time.Now().Unix()+1), doc + "{}", strings.Replace(doc, "running", "exited", 1), strings.Replace(doc, "true", "false", 1), strings.Replace(doc, "1970", "xxxx", 1), doc + strings.Repeat(" ", 1<<20)} {
+		data.Store(bad)
+		check("GET", startPath+id, 502, "")
+	}
+}
+
+func TestDockerStartCache(t *testing.T) {
+	var calls atomic.Int32
+	var stamp atomic.Int64
+	stamp.Store(200)
+	socket := startSocket(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		fmt.Fprint(w, startDoc(strings.Split(r.URL.Path, "/")[2], stamp.Load()))
+	}))
+	id := strings.Repeat("a", 64)
+	rows := []Container{{ID: id, Name: "web", State: "running", Created: 100}}
+	var s Signals
+	check := func(want int64, n int32) {
+		t.Helper()
+		s.Backfill(t.Context(), socket, false, rows)
+		s.Apply(rows)
+		if rows[0].Started != want || rows[0].Restarts != "" || rows[0].Crash || calls.Load() != n {
+			t.Fatalf("got %+v calls %d", rows[0], calls.Load())
+		}
+	}
+	check(0, 0)
+	s.subscribed()
+	check(200, 1)
+	for range 10 {
+		check(200, 1)
+	}
+	s.disconnected()
+	stamp.Store(300)
+	check(0, 1)
+	s.subscribed()
+	check(300, 2)
+	rows[0].State = "exited"
+	check(0, 2)
+	rows[0].State = "running"
+	stamp.Store(400)
+	check(400, 3)
+	rows[0].ID = strings.Repeat("b", 64)
+	stamp.Store(500)
+	check(500, 4)
+	s.Backfill(t.Context(), socket, false, nil)
+	stamp.Store(50)
+	check(0, 5)
+	check(0, 5)
+	if len(s.starts) != 1 {
+		t.Fatal("cache retained deleted IDs")
+	}
+}
+
+func TestDockerStartRace(t *testing.T) {
+	id := strings.Repeat("a", 64)
+	for _, action := range []string{"start", "stop", "disconnect", "invalid"} {
+		t.Run(action, func(t *testing.T) {
+			var s Signals
+			s.subscribed()
+			rows := []Container{{ID: id, State: "running"}}
+			var want atomic.Int64
+			socket := startSocket(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if action == "disconnect" {
+					s.disconnected()
+					s.subscribed()
+				} else {
+					name := id
+					if action == "invalid" {
+						name = "short"
+					}
+					event := action
+					if event == "invalid" {
+						event = "die"
+					}
+					now := time.Now()
+					if action == "start" {
+						want.Store(now.Unix())
+					}
+					s.observeAt([]byte(fmt.Sprintf(`{"Type":"container","Action":%q,"Actor":{"ID":%q},"timeNano":%d}`, event, name, now.UnixNano())), now)
+				}
+				fmt.Fprint(w, startDoc(id, 99))
+			}))
+			s.Backfill(t.Context(), socket, false, rows)
+			s.Apply(rows)
+			if rows[0].Started != want.Load() {
+				t.Fatal(rows)
+			}
+		})
+	}
+}
+
+func TestDockerStartLimits(t *testing.T) {
+	var s Signals
+	s.subscribed()
+	var requests atomic.Int32
+	var code atomic.Int32
+	code.Store(200)
+	socket := startSocket(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if code.Load() == 0 {
+			<-r.Context().Done()
+			return
+		}
+		w.WriteHeader(int(code.Load()))
+		fmt.Fprint(w, "123")
+	}))
+	rows := make([]Container, 65)
+	for i := range rows {
+		rows[i] = Container{ID: fmt.Sprintf("%064x", i), State: "running"}
+	}
+	for i, n := range []int32{32, 64, 65, 65} {
+		delay := s.Backfill(t.Context(), socket, true, rows)
+		if requests.Load() != n || (delay > 0) != (i < 2) {
+			t.Fatal(i, requests.Load(), delay)
+		}
+	}
+	s.disconnected()
+	s.subscribed()
+	code.Store(403)
+	for range 2 {
+		if d := s.Backfill(t.Context(), socket, true, rows); d < 4*time.Minute || requests.Load() != 66 {
+			t.Fatal(requests.Load(), d)
+		}
+	}
+	s = Signals{}
+	s.subscribed()
+	code.Store(0)
+	start := time.Now()
+	s.Backfill(context.Background(), socket, true, rows)
+	if time.Since(start) > time.Second || requests.Load() > 68 {
+		t.Fatal("unbounded reads")
+	}
+}

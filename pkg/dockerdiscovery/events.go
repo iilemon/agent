@@ -45,6 +45,9 @@ func events(ctx context.Context, socket string, signal func(bool), dirty chan<- 
 	if resp.StatusCode != http.StatusOK {
 		return
 	}
+	if len(signals) == 1 && signals[0] != nil {
+		signals[0].subscribed()
+	}
 	signal(true)
 	scanner := bufio.NewScanner(resp.Body)
 	for scanner.Scan() {

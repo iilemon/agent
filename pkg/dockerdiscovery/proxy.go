@@ -43,7 +43,17 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case eventPath:
 		p.events(w, r)
 	default:
-		w.WriteHeader(403)
+		id, ok := strings.CutPrefix(r.RequestURI, startPath)
+		if !ok || !validID(id) {
+			w.WriteHeader(403)
+			return
+		}
+		stamp, _ := readStart(r.Context(), p.socket, id, false)
+		if stamp == 0 {
+			w.WriteHeader(502)
+			return
+		}
+		json.NewEncoder(w).Encode(stamp)
 	}
 }
 

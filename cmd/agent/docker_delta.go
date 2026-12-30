@@ -34,6 +34,7 @@ type dockerSession struct {
 	alerts, engineDown bool
 	network            bool
 	signals            bool
+	startRetry         time.Duration
 
 	compact bool
 
@@ -153,7 +154,7 @@ func (s *dockerSender) sample(rows []dockerdiscovery.Container, now time.Time, f
 		if s.compact && len(frame.Upsert) > 1 {
 			frame.Upsert = *packImages(frame.Upsert)
 		}
-		// Include a clock reference only in reports carrying observed event evidence.
+		// Include a clock reference only in reports carrying start times or event evidence.
 		for _, row := range rows {
 			if row.Started != 0 || row.Restarts != "" || row.Crash {
 				frame.Sampled = now.Unix()
@@ -215,6 +216,9 @@ func (d *dockerSession) run(tasks *requestTaskSession, socket string) {
 			stripNetwork(rows)
 		}
 		if signals != nil && rows != nil {
+			if d.signals {
+				d.startRetry = signals.Backfill(ctx, socket, proxy, rows)
+			}
 			signals.Apply(rows)
 			for i := range rows {
 				if !d.alerts {
@@ -316,6 +320,9 @@ func (d *dockerSession) loop(ctx context.Context, mode <-chan bool, dirty <-chan
 			interval := 5 * time.Minute
 			if !active {
 				interval = fallback
+			}
+			if d.startRetry > 0 {
+				interval = min(interval, d.startRetry)
 			}
 			schedule(min(interval, time.Until(state.fullAt.Add(time.Hour))))
 		}
