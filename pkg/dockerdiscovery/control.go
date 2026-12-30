@@ -49,6 +49,7 @@ type proposal struct {
 	op     DockerOperation
 	until  time.Time
 	digest [32]byte
+	source os.FileInfo
 }
 
 var mutation sync.Mutex
@@ -101,8 +102,10 @@ type change struct {
 	updated, original map[string]any
 }
 type projectFile struct {
-	path          string
-	before, after []byte
+	path              string
+	before, after     []byte
+	source, directory os.FileInfo
+	lock              *os.File
 }
 type engine struct {
 	client  *http.Client
@@ -111,31 +114,36 @@ type engine struct {
 }
 
 func (e engine) call(method, path string, body any, out any) bool {
-	if method != "GET" && !e.allowed() {
-		return false
+	status := e.request(method, path, body, out)
+	return status >= 200 && status < 300
+}
+
+func (e engine) request(method, path string, body any, out any) int {
+	if e.ctx.Err() != nil || method != "GET" && !e.allowed() {
+		return 0
 	}
 	var buf bytes.Buffer
 	if body != nil && json.NewEncoder(&buf).Encode(body) != nil {
-		return false
+		return 0
 	}
 	req, err := http.NewRequestWithContext(e.ctx, method, "http://docker"+path, &buf)
 	if err != nil {
-		return false
+		return 0
 	}
 	req.Header.Set("Content-Type", "application/json")
 	r, err := e.client.Do(req)
 	if err != nil {
-		return false
+		return 0
 	}
 	defer r.Body.Close()
-	if r.StatusCode < 200 || r.StatusCode >= 300 {
-		return false
-	}
-	if out == nil {
-		return true
+	if r.StatusCode < 200 || r.StatusCode >= 300 || out == nil {
+		return r.StatusCode
 	}
 	b, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
-	return err == nil && len(b) <= maxBody && json.Unmarshal(b, out) == nil
+	if err != nil || len(b) > maxBody || json.Unmarshal(b, out) != nil {
+		return 0
+	}
+	return r.StatusCode
 }
 func (e engine) inspect(id string) (inspection, map[string]json.RawMessage, bool) {
 	var data json.RawMessage
@@ -149,7 +157,7 @@ func (c *Controller) Handle(ctx context.Context, socket, raw string, allowed fun
 	reply := DockerReply{Code: "refused"}
 	done := func() string { b, _ := json.Marshal(reply); return string(b) }
 	now := time.Now()
-	if len(raw) > 2048 || json.Unmarshal([]byte(raw), &in) != nil || !filepath.IsAbs(socket) || !allowed() || ctx.Err() != nil || len(in.Request) != 32 || !inWindow(in.Expires, now) || !validID(in.ID) || len(in.Name) > 255 || !namePattern.MatchString(in.Name) {
+	if len(raw) > 2048 || json.Unmarshal([]byte(raw), &in) != nil || len(in.Request) != 32 {
 		return done()
 	}
 	reply.Request = in.Request
@@ -158,6 +166,10 @@ func (c *Controller) Handle(ctx context.Context, socket, raw string, allowed fun
 		return done()
 	}
 	defer mutation.Unlock()
+	if !filepath.IsAbs(socket) || !allowed() || ctx.Err() != nil || !inWindow(in.Expires, now) || !validID(in.ID) || len(in.Name) > 255 || !namePattern.MatchString(in.Name) {
+		c.plan = nil
+		return done()
+	}
 	token := in.Token
 	if token != "" && in.Action == "delete" && in.Confirm != in.Name {
 		c.plan = nil
@@ -190,11 +202,15 @@ func (c *Controller) Handle(ctx context.Context, socket, raw string, allowed fun
 			return done()
 		}
 		in.Token = hex.EncodeToString(b[:])
-		c.plan = &proposal{in.DockerOperation, now.Add(30 * time.Second), fingerprint}
+		c.plan = &proposal{op: in.DockerOperation, until: now.Add(30 * time.Second), digest: fingerprint}
+		if x.file != nil {
+			c.plan.source = x.file.source
+		}
 		reply.Code, reply.Token, reply.Before, reply.After, reply.Compose = "preview", in.Token, x.before, x.after, x.compose
 		return done()
 	}
-	if !allowed() || ctx.Err() != nil || !inWindow(in.Expires, time.Now()) || plan.digest != fingerprint || !time.Now().Before(plan.until) {
+	if !allowed() || ctx.Err() != nil || !inWindow(in.Expires, time.Now()) || plan.digest != fingerprint || !time.Now().Before(plan.until) ||
+		(x.file != nil && (plan.source == nil || !os.SameFile(plan.source, x.file.source))) {
 		reply.Code = "conflict"
 		return done()
 	}
@@ -341,51 +357,127 @@ func (x *change) prepare(e engine) bool {
 func (e engine) action(id, action string) bool {
 	return validID(id) && e.call("POST", "/containers/"+id+"/"+action, nil, nil)
 }
-func (e engine) verify(id, name string, live bool, update map[string]any) bool {
-	for i := 0; i < 16 && e.ctx.Err() == nil; i++ {
+
+type verification uint8
+
+const (
+	pending verification = iota
+	verified
+	failed
+)
+
+func settingsMatch(h hostSettings, update map[string]any) bool {
+	if v, ok := update["RestartPolicy"]; ok && v != h.RestartPolicy {
+		return false
+	}
+	if v, ok := update["Memory"]; ok && v != h.Memory {
+		return false
+	}
+	if v, ok := update["NanoCpus"]; ok && v != h.NanoCpus {
+		return false
+	}
+	return true
+}
+
+func healthy(r inspection) bool {
+	return r.State.Status == "running" && (r.State.Health == nil || r.State.Health.Status == "healthy")
+}
+
+// "starting" and transport loss are not failed health checks. Never tear
+// down a replacement just because the verification budget ran out.
+func (e engine) verify(id, name string, live bool, update map[string]any) verification {
+	ctx, cancel := context.WithTimeout(e.ctx, 12*time.Second)
+	defer cancel()
+	e.ctx = ctx
+	stable := false
+	for ctx.Err() == nil {
+		r, _, ok := e.inspect(id)
+		if !ok || r.Name != "/"+name || !settingsMatch(r.HostConfig, update) {
+			return pending
+		}
+		switch {
+		case !live:
+			if r.State.Status == "exited" {
+				return verified
+			}
+			return pending
+		case healthy(r):
+			if stable {
+				return verified
+			}
+			stable = true
+		case r.State.Status == "exited" || r.State.Status == "running" && r.State.Health != nil && r.State.Health.Status == "unhealthy":
+			return failed
+		default:
+			stable = false
+		}
+		select {
+		case <-ctx.Done():
+			return pending
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	return pending
+}
+
+// Docker can keep stopping after the HTTP request times out. Only read
+// back the admitted ID. Never repeat the stop, force a kill or assume exit.
+func (e engine) stop(id, name string) bool {
+	if !e.allowed() {
+		return false
+	}
+	e.action(id, "stop?t=-1")
+	ctx, cancel := context.WithTimeout(e.ctx, 5*time.Second)
+	defer cancel()
+	e.ctx = ctx
+	for ctx.Err() == nil {
 		r, _, ok := e.inspect(id)
 		if !ok || r.Name != "/"+name {
 			return false
 		}
-		h := r.HostConfig
-		if v, ok := update["RestartPolicy"]; ok && v != h.RestartPolicy {
-			return false
-		}
-		if v, ok := update["Memory"]; ok && v != h.Memory {
-			return false
-		}
-		if v, ok := update["NanoCpus"]; ok && v != h.NanoCpus {
-			return false
-		}
-		if !live {
-			return r.State.Status == "exited"
+		if r.State.Status == "exited" {
+			return true
 		}
 		if r.State.Status != "running" {
 			return false
 		}
-		if r.State.Health == nil || r.State.Health.Status == "healthy" {
-			if i > 0 {
-				return true
-			}
-		} else if r.State.Health.Status != "starting" {
+		select {
+		case <-ctx.Done():
 			return false
+		case <-time.After(250 * time.Millisecond):
 		}
-		time.Sleep(250 * time.Millisecond)
 	}
 	return false
 }
+
 func (e engine) remove(id, name string) bool {
 	r, _, ok := e.inspect(id)
 	if !ok || r.Name != "/"+name || r.State.Status != "exited" && r.State.Status != "created" {
 		return false
 	}
-	return e.call("DELETE", "/containers/"+id+"?force=0&v=0", nil, nil)
+	if e.call("DELETE", "/containers/"+id+"?force=0&v=0", nil, nil) {
+		return true
+	}
+	// Lost acknowledgement. Only a definite absence resolves it.
+	return e.request("GET", "/containers/"+id+"/json", nil, nil) == http.StatusNotFound
 }
-func (e engine) update(id string, values map[string]any) bool {
+func (e engine) update(id string, values map[string]any) (bool, bool) {
 	var response struct{ Warnings []string }
-	return e.call("POST", "/containers/"+id+"/update", values, &response) && len(response.Warnings) == 0
+	status := e.request("POST", "/containers/"+id+"/update", values, &response)
+	return status == http.StatusOK && len(response.Warnings) == 0, status != 0
 }
+
+func (x *change) intact() bool { return x.file == nil || x.file.matches(x.file.after) }
+
 func (x *change) apply(e engine) string {
+	if !e.allowed() || e.ctx.Err() != nil {
+		return "refused"
+	}
+	// Leave at least twelve seconds of the admitted work window for recovery.
+	recovery := e
+	forward, cancel := context.WithTimeout(e.ctx, 24*time.Second)
+	defer cancel()
+	e.ctx = forward
 	id := x.ID
 	running := x.info.State.Status == "running"
 	switch x.Action {
@@ -395,90 +487,175 @@ func (x *change) apply(e engine) string {
 		}
 		return "uncertain"
 	case "stop", "restart", "start":
-		if running && (!e.action(id, "stop?t=-1") || !e.verify(id, x.Name, false, nil)) {
+		if running && !e.stop(id, x.Name) {
 			return "uncertain"
 		}
-		if x.Action == "stop" || e.action(id, "start") && e.verify(id, x.Name, true, nil) {
+		if x.Action == "stop" {
 			return "done"
 		}
-		if !running && e.action(id, "stop?t=-1") && e.verify(id, x.Name, false, nil) {
-			return "reverted"
+		if !e.action(id, "start") {
+			return "uncertain"
+		}
+		switch e.verify(id, x.Name, true, nil) {
+		case verified:
+			return "done"
+		case failed:
+			if !running && recovery.stop(id, x.Name) {
+				return "reverted"
+			}
 		}
 		return "uncertain"
 	}
-	if !e.allowed() {
-		return "refused"
-	}
-	if x.file != nil && !x.file.swap(false) {
-		return "conflict"
+	if x.file != nil {
+		defer x.file.release()
+		if !x.file.swap(false) {
+			return "conflict"
+		}
+		if !x.intact() {
+			return "uncertain"
+		}
 	}
 	result := "uncertain"
-	if x.Action == "port" {
-		result = x.replace(e)
-	} else if e.update(id, x.updated) && e.verify(id, x.Name, running, x.updated) {
-		result = "done"
-	} else if e.update(id, x.original) && e.verify(id, x.Name, running, x.original) {
-		result = "reverted"
+	if !e.allowed() || e.ctx.Err() != nil {
+		result = "refused" // No engine mutation attempted.
+	} else if x.Action == "port" {
+		result = x.replace(e, recovery)
+	} else {
+		result = x.update(e, recovery, running)
 	}
-	if x.file != nil && result == "done" && !x.file.matches(x.file.after) {
-		return "uncertain"
-	}
-	if x.file != nil && result != "done" && (!x.file.swap(true) || !x.file.matches(x.file.before)) {
-		return "uncertain"
-	}
-	return result
-}
-func (x *change) replace(e engine) string {
-	// No mount, writable root or custom network is accepted here. Keep the old
-	// object intact until the pinned replacement has passed verification.
-	backup := "ndm-" + x.ID[:24]
-	var config, host map[string]json.RawMessage
-	if json.Unmarshal(x.raw["Config"], &config) != nil || json.Unmarshal(x.raw["HostConfig"], &host) != nil {
-		return "refused"
-	}
-	pins := x.info.HostConfig.PortBindings
-	pins[x.key][0].HostPort = x.after
-	host["PortBindings"], _ = json.Marshal(pins)
-	config["Image"], _ = json.Marshal(x.info.Image)
-	config["HostConfig"], _ = json.Marshal(host)
-	if !e.action(x.ID, "stop?t=-1") || !e.verify(x.ID, x.Name, false, nil) {
-		return "uncertain"
-	}
-	rename := func(name string) bool { return e.action(x.ID, "rename?name="+url.QueryEscape(name)) }
-	renamed := rename(backup)
-	var next struct {
-		ID       string
-		Warnings []string
-	}
-	if renamed && e.call("POST", "/containers/create?name="+url.QueryEscape(x.Name), config, &next) && validID(next.ID) {
-		if len(next.Warnings) == 0 && e.action(next.ID, "start") && e.verify(next.ID, x.Name, true, nil) {
-			r, _, ok := e.inspect(next.ID)
-			if ok && r.Image == x.info.Image && reflect.DeepEqual(r.HostConfig.PortBindings, pins) && r.HostConfig.ReadonlyRootfs && r.HostConfig.NetworkMode == x.info.HostConfig.NetworkMode {
-				if e.remove(x.ID, backup) {
-					return "done"
-				}
-				// Do not destroy a verified replacement after an ambiguous DELETE.
+	if x.file != nil {
+		if !x.intact() {
+			return "uncertain"
+		}
+		// An uncertain engine result must never silently reinstall the old file.
+		if result == "reverted" || result == "refused" {
+			if !x.file.swap(true) || !x.file.matches(x.file.before) {
 				return "uncertain"
 			}
 		}
-		r, _, ok := e.inspect(next.ID)
-		if !ok || r.Name != "/"+x.Name {
-			return "uncertain"
-		}
-		if r.State.Status == "running" && !e.action(next.ID, "stop?t=-1") {
-			return "uncertain"
-		}
-		if !e.remove(next.ID, x.Name) {
+	}
+	return result
+}
+
+func (x *change) update(e, recovery engine, running bool) string {
+	applied, answered := e.update(x.ID, x.updated)
+	if applied {
+		switch e.verify(x.ID, x.Name, running, x.updated) {
+		case verified:
+			return "done"
+		case pending:
 			return "uncertain"
 		}
 	}
-	if (!renamed || rename(x.Name)) && e.action(x.ID, "start") && e.verify(x.ID, x.Name, true, nil) {
+	// An external resource edit or a lost reply is not permission to
+	// unconditionally overwrite the current value with our preview.
+	r, _, ok := recovery.inspect(x.ID)
+	if !ok || r.Name != "/"+x.Name || r.State.Status != x.info.State.Status || !x.intact() {
+		return "uncertain"
+	}
+	if settingsMatch(r.HostConfig, x.updated) {
+		if restored, _ := recovery.update(x.ID, x.original); !restored {
+			return "uncertain"
+		}
+	} else if !answered || !settingsMatch(r.HostConfig, x.original) {
+		// After a timeout the original value might still change underneath us.
+		return "uncertain"
+	}
+	if recovery.verify(x.ID, x.Name, running, x.original) == verified {
 		return "reverted"
 	}
 	return "uncertain"
 }
 
-func (f *projectFile) matches(content []byte) bool {
-	data, err := os.ReadFile(f.path)
-	return err == nil && bytes.Equal(data, content)
+func (x *change) replace(e, recovery engine) string {
+	backup := "ndm-" + x.ID[:24]
+	var config, host map[string]json.RawMessage
+	if json.Unmarshal(x.raw["Config"], &config) != nil || json.Unmarshal(x.raw["HostConfig"], &host) != nil || config == nil || host == nil {
+		return "refused"
+	}
+	// Preserve the original binding for rollback verification.
+	bindingCopy := x.info.HostConfig.PortBindings[x.key][0]
+	bindingCopy.HostPort = x.after
+	pins := map[string][]binding{x.key: {bindingCopy}}
+	host["PortBindings"], _ = json.Marshal(pins)
+	config["Image"], _ = json.Marshal(x.info.Image)
+	config["HostConfig"], _ = json.Marshal(host)
+	matches := func(r inspection, name string, want map[string][]binding) bool {
+		return r.Name == "/"+name && r.Image == x.info.Image && reflect.DeepEqual(r.HostConfig.PortBindings, want) && r.HostConfig.ReadonlyRootfs && r.HostConfig.NetworkMode == x.info.HostConfig.NetworkMode
+	}
+	if !e.stop(x.ID, x.Name) {
+		return "uncertain"
+	}
+	rename := func(client engine, name string) bool {
+		return client.action(x.ID, "rename?name="+url.QueryEscape(name))
+	}
+	renamed := rename(e, backup)
+	var next struct {
+		ID       string
+		Warnings []string
+	}
+	if renamed {
+		status := e.request("POST", "/containers/create?name="+url.QueryEscape(x.Name), config, &next)
+		if status == 0 {
+			return "uncertain"
+		}
+		created := status >= 200 && status < 300
+		if created && validID(next.ID) && next.ID != x.ID {
+			if len(next.Warnings) == 0 {
+				status = e.request("POST", "/containers/"+next.ID+"/start", nil, nil)
+				if status == 0 {
+					return "uncertain"
+				}
+			}
+			if len(next.Warnings) == 0 && status >= 200 && status < 300 {
+				switch e.verify(next.ID, x.Name, true, nil) {
+				case pending:
+					return "uncertain"
+				case verified:
+					r, _, ok := e.inspect(next.ID)
+					if !ok || !healthy(r) || !matches(r, x.Name, pins) || !x.intact() {
+						return "uncertain"
+					}
+					if !e.remove(x.ID, backup) {
+						return "uncertain"
+					}
+					r, _, ok = recovery.inspect(next.ID)
+					if ok && healthy(r) && matches(r, x.Name, pins) {
+						return "done"
+					}
+					return "uncertain"
+				}
+			}
+			r, _, ok := recovery.inspect(next.ID)
+			if !ok || !matches(r, x.Name, pins) || !x.intact() {
+				return "uncertain"
+			}
+			if r.State.Status == "running" && !recovery.stop(next.ID, x.Name) {
+				return "uncertain"
+			}
+			if !recovery.remove(next.ID, x.Name) {
+				return "uncertain"
+			}
+		} else if created {
+			return "uncertain"
+		}
+	}
+	r, _, ok := recovery.inspect(x.ID)
+	if !ok || r.State.Status != "exited" || !x.intact() {
+		return "uncertain"
+	}
+	if matches(r, backup, x.info.HostConfig.PortBindings) {
+		if !rename(recovery, x.Name) {
+			return "uncertain"
+		}
+	} else if !matches(r, x.Name, x.info.HostConfig.PortBindings) {
+		return "uncertain"
+	}
+	if recovery.action(x.ID, "start") && recovery.verify(x.ID, x.Name, true, nil) == verified {
+		r, _, ok = recovery.inspect(x.ID)
+		if ok && healthy(r) && matches(r, x.Name, x.info.HostConfig.PortBindings) {
+			return "reverted"
+		}
+	}
+	return "uncertain"
 }

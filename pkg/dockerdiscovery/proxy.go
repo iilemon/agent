@@ -120,16 +120,13 @@ func (p *proxy) events(w http.ResponseWriter, r *http.Request) {
 	encoder := json.NewEncoder(w)
 	for scan.Scan() {
 		line := scan.Bytes()
-		keep, err := relevant(line)
+		var event signalEvent
+		keep, err := parseEvent(line, &event)
 		if err != nil {
 			return
 		}
 		if !keep {
 			continue
-		}
-		var event signalEvent
-		if json.Unmarshal(line, &event) != nil {
-			return
 		}
 		event.Action, _, _ = strings.Cut(event.Action, ":")
 		if attrs := event.Actor.Attributes; attrs != nil {

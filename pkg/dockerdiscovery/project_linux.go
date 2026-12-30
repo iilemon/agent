@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"gopkg.in/yaml.v3"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -57,8 +58,12 @@ func (x *change) project(e engine) bool {
 	if labels[p+"project.working_dir"] != dir || labels[p+"project.config_files"] != path || !safePath(path) {
 		return false
 	}
-	data, err := os.ReadFile(path)
-	if err != nil || len(data) > 65536 || bytes.ContainsAny(data, "$&*!#|>") || bytes.Contains(data, []byte("---")) || bytes.Contains(data, []byte("...")) {
+	file := openProject(path)
+	if file == nil {
+		return false
+	}
+	data := file.before
+	if bytes.ContainsAny(data, "$&*!#|>") || bytes.Contains(data, []byte("---")) || bytes.Contains(data, []byte("...")) {
 		return false
 	}
 	var cfg projectSpec
@@ -175,15 +180,90 @@ func (x *change) project(e engine) bool {
 	if err1 != nil || err2 != nil || !bytes.Equal(b1, b2) {
 		return false
 	}
-	x.file = &projectFile{path, data, next}
+	file.after = next
+	x.file = file
 	return true
 }
+
+// flock coordinates cooperating writers only. A dedicated single-writer
+// directory must be explicitly declared in addition to the project root.
+func openProject(path string) *projectFile {
+	f := &projectFile{path: path}
+	f.directory, _ = os.Lstat(filepath.Dir(path))
+	f.source, _ = os.Lstat(path)
+	if f.directory == nil || f.source == nil {
+		return nil
+	}
+	f.before = f.read()
+	if f.before == nil {
+		return nil
+	}
+	return f
+}
+
+func (f *projectFile) read() []byte {
+	if os.Getenv("NDM_COMPOSE_SINGLE_WRITER") != "1" || os.Getenv("NDM_COMPOSE_ROOT") != filepath.Dir(filepath.Dir(f.path)) || !safePath(f.path) {
+		return nil
+	}
+	dir, err := os.Lstat(filepath.Dir(f.path))
+	if err != nil || !os.SameFile(dir, f.directory) {
+		return nil
+	}
+	in, err := os.OpenFile(f.path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil
+	}
+	defer in.Close()
+	info, err := in.Stat()
+	if err != nil || !os.SameFile(info, f.source) || !info.Mode().IsRegular() || info.Size() > 65536 {
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(in, 65537))
+	if err != nil || len(data) > 65536 || int64(len(data)) != info.Size() {
+		return nil
+	}
+	current, err := os.Lstat(f.path)
+	if err != nil || !os.SameFile(info, current) || !current.ModTime().Equal(info.ModTime()) || !safePath(f.path) {
+		return nil
+	}
+	return data
+}
+
+func (f *projectFile) matches(expected []byte) bool {
+	data := f.read()
+	return data != nil && bytes.Equal(data, expected)
+}
+
+func (f *projectFile) release() {
+	if f.lock != nil {
+		f.lock.Close()
+		f.lock = nil
+	}
+}
+
 func (f *projectFile) swap(undo bool) bool {
 	old, next := f.before, f.after
 	if undo {
+		if f.lock == nil {
+			return false
+		}
 		old, next = next, old
+	} else {
+		if f.lock != nil || !f.matches(old) {
+			return false
+		}
+		dir, err := os.OpenFile(filepath.Dir(f.path), os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+		if err != nil {
+			return false
+		}
+		fi, err := dir.Stat()
+		if err != nil || !os.SameFile(fi, f.directory) || syscall.Flock(int(dir.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+			dir.Close()
+			return false
+		}
+		f.lock = dir
 	}
-	if !safePath(f.path) {
+	if !f.matches(old) || len(next) > 65536 {
 		return false
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(f.path), ".ndm-*")
@@ -193,9 +273,13 @@ func (f *projectFile) swap(undo bool) bool {
 	defer os.Remove(tmp.Name())
 	_, err = tmp.Write(next)
 	synced := tmp.Sync()
-	if tmp.Close() != nil || err != nil || synced != nil || !safePath(f.path) {
+	info, statErr := tmp.Stat()
+	if tmp.Close() != nil || err != nil || synced != nil || statErr != nil || !f.matches(old) {
 		return false
 	}
-	current, err := os.ReadFile(f.path)
-	return err == nil && bytes.Equal(old, current) && os.Rename(tmp.Name(), f.path) == nil
+	if os.Rename(tmp.Name(), f.path) != nil {
+		return false
+	}
+	f.source = info
+	return true
 }

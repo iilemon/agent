@@ -14,7 +14,12 @@ const controlType = 0x444f4303
 func controlEnabled(o dockerOffer) bool {
 	_, proxy := os.LookupEnv("NDM_DOCKER_PROXY")
 	values := o.header.Get("nezha-docker-control")
-	return runtime.GOOS == "linux" && !proxy && filepath.IsAbs(o.socket) && os.Getenv("NDM_DOCKER_SOCKET") == o.socket && len(values) == 1 && values[0] == "1" && !loadRuntimeConfig().DisableCommandExecute
+	// Older read-only installations also set NDM_DOCKER_SOCKET. Never treat
+	// the transport choice itself as consent to manage the engine.
+	return runtime.GOOS == "linux" && !proxy && os.Getenv("NDM_DOCKER_CONTROL") == "1" &&
+		filepath.IsAbs(o.socket) && os.Getenv("NDM_DOCKER_SOCKET") == o.socket &&
+		discoveryAccepted(o.header, o.socket) && dockerDeltaAccepted(o.header) &&
+		len(values) == 1 && values[0] == "1" && !loadRuntimeConfig().DisableCommandExecute
 }
 func (d *dockerSession) manage(tasks *requestTaskSession, o dockerOffer, dirty chan<- struct{}) {
 	var controller dockerdiscovery.Controller

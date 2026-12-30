@@ -1,17 +1,20 @@
 package main
 
 import (
-	"google.golang.org/grpc/metadata"
+	"path/filepath"
 	"testing"
+
+	"google.golang.org/grpc/metadata"
 )
 
 func TestDockerNegotiation(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "mock")
 	for _, tc := range []struct {
 		socket, version string
 		enabled         bool
 	}{
 		{"", "1", false}, {"tcp://example:2375", "1", false}, {"relative", "1", false},
-		{"/tmp/mock", "", false}, {"/tmp/mock", "2", false}, {"/tmp/mock", "1", true},
+		{socket, "", false}, {socket, "2", false}, {socket, "1", true},
 	} {
 		if discoveryAccepted(metadata.Pairs(dockerCapability, tc.version), tc.socket) != tc.enabled {
 			t.Fatalf("unexpected decision %+v", tc)

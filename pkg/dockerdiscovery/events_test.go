@@ -16,4 +16,12 @@ func TestDockerEventFilter(t *testing.T) {
 	if _, err := relevant([]byte("not json")); err == nil {
 		t.Fatal("invalid hint")
 	}
+	for _, bad := range []string{
+		`{"Type":"container","Action":"start","timeNano":"bad"}`,
+		`{"Type":"container","Action":"die","Actor":{"Attributes":{"exitCode":{}}}}`,
+	} {
+		if _, err := relevant([]byte(bad)); err == nil {
+			t.Fatal("must end untrusted stream")
+		}
+	}
 }

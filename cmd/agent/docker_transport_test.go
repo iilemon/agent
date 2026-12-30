@@ -65,17 +65,46 @@ func TestDockerAutomaticReadAndWriteSeparation(t *testing.T) {
 	old := runtimeConfigSnapshot.Load()
 	defer runtimeConfigSnapshot.Store(old)
 	publishRuntimeConfig(model.AgentConfig{})
+	t.Setenv("NDM_DOCKER_CONTROL", "1")
 	t.Setenv("NDM_DOCKER_PROXY", "")
 	t.Setenv("NDM_DOCKER_SOCKET", "/tmp/lab.sock")
-	o := dockerOffer{socket: "/tmp/lab.sock", header: metadata.Pairs("nezha-docker-control", "1")}
+	o := dockerOffer{socket: "/tmp/lab.sock", header: metadata.Pairs("nezha-docker-control", "1", dockerCapability, "1", dockerDeltaCapability, "2")}
+	check := func(want bool) {
+		t.Helper()
+		md, _ := metadata.FromOutgoingContext(o.context(t.Context()))
+		if controlEnabled(o) != want || (len(md.Get("nezha-docker-control")) == 1) != want || !discoveryAccepted(md, discoverySocket()) {
+			t.Fatalf("invalid upgrade negotiation %v", md)
+		}
+	}
 	if controlEnabled(o) || discoverySocket() != "" {
 		t.Fatal("proxy bypass")
 	}
 	os.Unsetenv("NDM_DOCKER_PROXY")
+	os.Unsetenv("NDM_DOCKER_CONTROL")
+	check(false)
+	for _, v := range []string{"", "true", "0", " 1"} {
+		t.Setenv("NDM_DOCKER_CONTROL", v)
+		check(false)
+	}
+	t.Setenv("NDM_DOCKER_CONTROL", "1")
+	check(true)
+	o.header.Delete(dockerDeltaCapability)
+	check(false)
+	o.header.Set(dockerDeltaCapability, "2")
+	o.header.Delete("nezha-docker-control")
+	check(false)
+	o.header.Set("nezha-docker-control", "1")
+	t.Setenv("NDM_DOCKER_PROXY", o.socket)
+	check(false)
+	os.Unsetenv("NDM_DOCKER_PROXY")
+	t.Setenv("NDM_DOCKER_CONTROL", "0")
+	check(false)
+	t.Setenv("NDM_DOCKER_CONTROL", "1")
 	if !controlEnabled(o) {
 		t.Fatal("missing capability")
 	}
 	publishRuntimeConfig(model.AgentConfig{DisableCommandExecute: true})
+	check(false)
 	if controlEnabled(o) || discoverySocket() != o.socket {
 		t.Fatal("disabled commands must keep discovery")
 	}

@@ -39,9 +39,17 @@ func (s *Signals) observe(line []byte) {
 
 func (s *Signals) observeAt(line []byte, now time.Time) {
 	var e signalEvent
-	if json.Unmarshal(line, &e) != nil || e.Type != "container" {
+	if err := json.Unmarshal(line, &e); err != nil {
+		s.Invalidate()
 		return
 	}
+	if e.Type != "container" {
+		return
+	}
+	s.record(e, now)
+}
+
+func (s *Signals) record(e signalEvent, now time.Time) {
 	id := e.Actor.ID
 	s.mu.Lock()
 	defer s.mu.Unlock()

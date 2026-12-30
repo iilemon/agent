@@ -13,8 +13,14 @@ import (
 
 // Only a hint. Never trust event attributes as container metadata.
 func relevant(line []byte) (bool, error) {
-	var hint struct{ Type, Action string }
-	if err := json.Unmarshal(line, &hint); err != nil || hint.Type == "" || hint.Action == "" {
+	var hint signalEvent
+	return parseEvent(line, &hint)
+}
+
+// Reject a partial lifecycle record before announcing a dirty list. An
+// uninterrupted subscription is the basis for reusing verified start times.
+func parseEvent(line []byte, hint *signalEvent) (bool, error) {
+	if err := json.Unmarshal(line, hint); err != nil || hint.Type == "" || hint.Action == "" {
 		return false, errUnavailable
 	}
 	if hint.Type != "container" {
@@ -51,13 +57,14 @@ func events(ctx context.Context, socket string, signal func(bool), dirty chan<- 
 	signal(true)
 	scanner := bufio.NewScanner(resp.Body)
 	for scanner.Scan() {
-		changed, err := relevant(scanner.Bytes())
+		var event signalEvent
+		changed, err := parseEvent(scanner.Bytes(), &event)
 		if err != nil {
 			return
 		}
 		if changed {
 			if len(signals) == 1 && signals[0] != nil {
-				signals[0].observe(scanner.Bytes())
+				signals[0].record(event, time.Now())
 			}
 			select {
 			case dirty <- struct{}{}:
