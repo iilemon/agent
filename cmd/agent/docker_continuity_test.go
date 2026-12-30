@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -106,17 +107,17 @@ func TestDockerRefillDoesNotRenewInventory(t *testing.T) {
 		defer cancel()
 		mode := make(chan bool, 1)
 		mode <- true
-		reads, fills := 0, 0
-		d := &dockerSession{startRetry: time.Second, refill: func(*dockerSender) (dockerFrame, bool) { fills++; return dockerFrame{}, true }}
-		go d.loop(ctx, mode, nil, func() []dockerdiscovery.Container { reads++; return []dockerdiscovery.Container{} }, func(*pb.TaskResult) error { return nil })
+		var reads, fills atomic.Int32
+		d := &dockerSession{startRetry: time.Second, refill: func(*dockerSender) (dockerFrame, bool) { fills.Add(1); return dockerFrame{}, true }}
+		go d.loop(ctx, mode, nil, func() []dockerdiscovery.Container { reads.Add(1); return []dockerdiscovery.Container{} }, func(*pb.TaskResult) error { return nil })
 		time.Sleep(299 * time.Second)
 		synctest.Wait()
-		if reads != 1 || fills != 299 || d.heartbeat(time.Now()) != "1:299:e" {
-			t.Fatal(reads, fills)
+		if reads.Load() != 1 || fills.Load() != 299 || d.heartbeat(time.Now()) != "1:299:e" {
+			t.Fatal(reads.Load(), fills.Load())
 		}
 		time.Sleep(time.Second)
 		synctest.Wait()
-		if reads != 2 {
+		if reads.Load() != 2 {
 			t.Fatal("lost periodic check")
 		}
 	})
