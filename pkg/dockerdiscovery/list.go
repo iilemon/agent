@@ -32,12 +32,16 @@ type Container struct {
 	Health string `json:"health,omitempty"`
 }
 
+// Bound byte lengths before matching. Counted repetitions expand into large
+// regexp programs during initialization, even with discovery disabled.
 var (
-	idPattern    = regexp.MustCompile("^[a-f0-9]{64}$")
-	namePattern  = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,254}$")
-	imagePattern = regexp.MustCompile("^[a-zA-Z0-9_./:@+\\[\\]-]{1,512}$")
+	idPattern    = regexp.MustCompile("^[a-f0-9]+$")
+	namePattern  = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
+	imagePattern = regexp.MustCompile("^[a-zA-Z0-9_./:@+\\[\\]-]+$")
 	statePattern = regexp.MustCompile("^(created|restarting|running|removing|paused|exited|dead)$")
 )
+
+func validID(id string) bool { return len(id) == 64 && idPattern.MatchString(id) }
 
 // Neither operation follows redirects or consults HTTP proxy variables.
 func localClient(socket string) *http.Client {
@@ -97,7 +101,7 @@ func decode(body io.Reader) ([]Container, error) {
 			return nil, errUnavailable
 		}
 		name := strings.TrimPrefix(row.Names[0], "/")
-		if !idPattern.MatchString(row.ID) || !namePattern.MatchString(name) || !imagePattern.MatchString(row.Image) || !statePattern.MatchString(row.State) || ids[row.ID] || names[name] {
+		if !validID(row.ID) || len(name) > 255 || len(row.Image) > 512 || !namePattern.MatchString(name) || !imagePattern.MatchString(row.Image) || !statePattern.MatchString(row.State) || ids[row.ID] || names[name] {
 			return nil, errUnavailable
 		}
 		ids[row.ID], names[name] = true, true

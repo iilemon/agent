@@ -119,7 +119,7 @@ func (p *proxy) events(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		event.Action, _, _ = strings.Cut(event.Action, ":")
-		if !idPattern.MatchString(event.Actor.ID) || event.TimeNano <= 0 {
+		if !validID(event.Actor.ID) || event.TimeNano <= 0 {
 			event.Actor.ID = ""
 			event.TimeNano = 0
 		}

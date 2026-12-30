@@ -23,7 +23,7 @@ type Signals struct {
 
 func (s *Signals) observe(line []byte) {
 	var e signalEvent
-	if json.Unmarshal(line, &e) != nil || e.Type != "container" || e.TimeNano <= 0 || !idPattern.MatchString(e.Actor.ID) {
+	if json.Unmarshal(line, &e) != nil || e.Type != "container" || e.TimeNano <= 0 || !validID(e.Actor.ID) {
 		return
 	}
 	id := e.Actor.ID
