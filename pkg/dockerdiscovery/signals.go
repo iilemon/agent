@@ -28,6 +28,7 @@ type Signals struct {
 	mu        sync.Mutex
 	byID      map[string]signalState
 	connected bool
+	parked    func()
 	starts    map[string]*startEntry
 	blocked   time.Time
 }
@@ -57,6 +58,9 @@ func (s *Signals) observeAt(line []byte, now time.Time) {
 	}
 	if e.Action != "oom" {
 		delete(s.starts, id)
+	}
+	if s.parked != nil {
+		return
 	}
 	if age := now.Sub(time.Unix(0, e.TimeNano)); e.TimeNano <= 0 || age < -time.Second || age > 30*time.Second {
 		delete(s.byID, id)
@@ -108,6 +112,28 @@ func (s *Signals) observeAt(line []byte, now time.Time) {
 	v.last = e.TimeNano
 	s.byID[id] = v
 }
+
+// Park discards stream-scoped alert evidence. Lifecycle events keep
+// invalidating timing entries, but no new observations accumulate offline.
+func (s *Signals) Park(stop func()) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.connected {
+		return false
+	}
+	s.byID = nil
+	s.parked = stop
+	return true
+}
+func (s *Signals) Resume() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.parked == nil || !s.connected {
+		return false
+	}
+	s.parked = nil
+	return true
+}
 func (s *Signals) subscribed() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -117,6 +143,10 @@ func (s *Signals) subscribed() {
 func (s *Signals) disconnected() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.parked != nil {
+		s.parked()
+		s.parked = nil
+	}
 	s.byID, s.starts, s.connected = nil, nil, false
 }
 func (s *Signals) Apply(rows []Container) {

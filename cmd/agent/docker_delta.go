@@ -30,6 +30,8 @@ func signalsAccepted(md metadata.MD) bool {
 }
 
 type dockerSession struct {
+	resumed, timeEdit  bool
+	refill             func(*dockerSender) (dockerFrame, bool)
 	shortKeys          bool
 	alerts, engineDown bool
 	network            bool
@@ -63,9 +65,10 @@ func (d *dockerSession) heartbeat(now time.Time) string {
 }
 
 type dockerEdit struct {
-	Name   string `json:"n"`
-	State  string `json:"s"`
-	Health string `json:"h,omitempty"`
+	Started *int64 `json:"t,omitempty"`
+	Name    string `json:"n"`
+	State   string `json:"s"`
+	Health  string `json:"h,omitempty"`
 }
 type dockerFrame struct {
 	Epoch   uint64                       `json:"epoch,omitempty"`
@@ -77,6 +80,7 @@ type dockerFrame struct {
 }
 
 type dockerSender struct {
+	timeEdit  bool
 	shortKeys bool
 	epoch     uint64
 	compact   bool
@@ -106,8 +110,27 @@ func packImages(rows []dockerdiscovery.Container) *[]dockerdiscovery.Container {
 	}
 	return &out
 }
+func (s *dockerSender) change(frame *dockerFrame, prev, r dockerdiscovery.Container, found bool) {
+	if found && s.compact {
+		edit := dockerEdit{Name: r.Name, State: r.State, Health: r.Health}
+		prev.Name, prev.State, prev.Health = r.Name, r.State, r.Health
+		if s.timeEdit && prev.Started != r.Started {
+			stamp := r.Started
+			edit.Started = &stamp
+			prev.Started = stamp
+		}
+		if prev == r {
+			if frame.Edit == nil {
+				frame.Edit = make(map[string]dockerEdit)
+			}
+			frame.Edit[r.ID] = edit
+			return
+		}
+	}
+	frame.Upsert = append(frame.Upsert, r)
+}
+
 func (s *dockerSender) sample(rows []dockerdiscovery.Container, now time.Time, force bool) *pb.TaskResult {
-	var data []byte
 	frame := dockerFrame{}
 	if rows != nil {
 		// Cap network metadata before comparing, so a stable overflow does not
@@ -133,14 +156,7 @@ func (s *dockerSender) sample(rows []dockerdiscovery.Container, now time.Time, f
 			for _, r := range rows {
 				prev, found := byID[r.ID]
 				if prev != r {
-					if s.compact && found && prev.Image == r.Image && prev.Created == r.Created && prev.Started == r.Started && prev.Mode == r.Mode && prev.Compose == r.Compose && prev.Ports == r.Ports && prev.Crash == r.Crash && prev.Restarts == r.Restarts {
-						if frame.Edit == nil {
-							frame.Edit = make(map[string]dockerEdit)
-						}
-						frame.Edit[r.ID] = dockerEdit{r.Name, r.State, r.Health}
-					} else {
-						frame.Upsert = append(frame.Upsert, r)
-					}
+					s.change(&frame, prev, r, found)
 				}
 				delete(byID, r.ID)
 			}
@@ -151,6 +167,12 @@ func (s *dockerSender) sample(rows []dockerdiscovery.Container, now time.Time, f
 				return nil
 			}
 		}
+	}
+	return s.encode(frame, rows, now)
+}
+func (s *dockerSender) encode(frame dockerFrame, rows []dockerdiscovery.Container, now time.Time) *pb.TaskResult {
+	var data []byte
+	if rows != nil {
 		if s.compact && len(frame.Upsert) > 1 {
 			frame.Upsert = *packImages(frame.Upsert)
 		}
@@ -196,21 +218,24 @@ func (s *dockerSender) sample(rows []dockerdiscovery.Container, now time.Time, f
 	return &pb.TaskResult{Type: dockerReportV2, Id: s.seq, Successful: true, Data: string(data)}
 }
 
-func (d *dockerSession) run(tasks *requestTaskSession, socket string) {
-	ctx, cancel := context.WithCancel(tasks.Context())
-	var signals *dockerdiscovery.Signals
-	if d.signals || d.alerts {
-		signals = new(dockerdiscovery.Signals)
+func (d *dockerSession) run(tasks *requestTaskSession, w *dockerWatch) {
+	ctx := tasks.Context()
+	signals, socket := w.signals, w.socket
+	_, proxy := os.LookupEnv("NDM_DOCKER_PROXY")
+	if d.signals {
+		d.refill = func(s *dockerSender) (dockerFrame, bool) {
+			d.startRetry = signals.Backfill(ctx, socket, proxy, s.last)
+			var f dockerFrame
+			ok := signals.VisitStarts(s.last, func(i int, stamp int64) {
+				prev := s.last[i]
+				s.last[i].Started = stamp
+				s.change(&f, prev, s.last[i], true)
+			})
+			return f, ok
+		}
 	}
-	mode, dirty, done := make(chan bool, 2), make(chan struct{}, 1), make(chan struct{})
-	go func() {
-		defer close(done)
-		dockerdiscovery.Watch(ctx, socket, mode, dirty, signals)
-	}()
-	defer func() { cancel(); <-done }()
-	d.loop(ctx, mode, dirty, func() []dockerdiscovery.Container {
+	d.loop(ctx, w.mode, w.dirty, func() []dockerdiscovery.Container {
 		rows, err := dockerdiscovery.List(ctx, socket)
-		_, proxy := os.LookupEnv("NDM_DOCKER_PROXY")
 		d.engineDown = d.alerts && dockerdiscovery.EngineDown(err, proxy)
 		if !d.network {
 			stripNetwork(rows)
@@ -238,19 +263,22 @@ func (d *dockerSession) run(tasks *requestTaskSession, socket string) {
 // check earlier; a continuous burst cannot postpone it. Failed reads never
 // become removals, and subscriptions are restored independently.
 func (d *dockerSession) loop(ctx context.Context, mode <-chan bool, dirty <-chan struct{}, read func() []dockerdiscovery.Container, send func(*pb.TaskResult) error) {
-	state := dockerSender{shortKeys: d.shortKeys, compact: d.compact}
-	var active, force, down bool
-	select {
-	case active = <-mode:
-	case <-ctx.Done():
-		return
+	state := dockerSender{shortKeys: d.shortKeys, compact: d.compact, timeEdit: d.timeEdit}
+	var force, down bool
+	active := d.resumed
+	if !active {
+		select {
+		case active = <-mode:
+		case <-ctx.Done():
+			return
+		}
 	}
 	if d.alerts && active {
 		state.epoch = 1
 	}
 	timer := time.NewTimer(0)
 	defer timer.Stop()
-	var due, last time.Time
+	var due, last, checked, nextList time.Time
 	fallback := dockerPollInterval()
 	retry := time.Second * 2
 	schedule := func(delay time.Duration) {
@@ -268,6 +296,7 @@ func (d *dockerSession) loop(ctx context.Context, mode <-chan bool, dirty <-chan
 		case <-ctx.Done():
 			return
 		case up := <-mode:
+			nextList = time.Time{}
 			active = up
 			if d.alerts {
 				if up {
@@ -288,20 +317,46 @@ func (d *dockerSession) loop(ctx context.Context, mode <-chan bool, dirty <-chan
 				schedule(0)
 			}
 		case <-dirty:
+			nextList = time.Time{}
 			if !state.failed {
 				schedule(750 * time.Millisecond)
 			}
 		case <-timer.C:
 			due = time.Time{}
-			rows := read()
+			var result *pb.TaskResult
+			now := time.Now()
+			// A budget retry is not a new inventory check. Reuse the sender's
+			// only baseline, never move the reconciliation or freshness deadline.
+			refill := active && d.refill != nil && !state.failed && !force && now.Before(nextList) && now.Sub(state.fullAt) < time.Hour && len(mode)+len(dirty) == 0
+			if refill {
+				frame, ok := d.refill(&state)
+				refill = ok && len(mode)+len(dirty) == 0
+				if !refill {
+					// A concurrent invalidation can revoke an in-place edit.
+					force = len(frame.Edit)+len(frame.Upsert) > 0
+				} else if len(frame.Edit)+len(frame.Upsert) > 0 {
+					result = state.encode(frame, state.last, time.Now())
+					if state.failed {
+						force = true
+					}
+				}
+			}
+			if !refill {
+				rows := read()
+				checked = time.Now()
+				if down != d.engineDown && rows == nil {
+					state.failed = false
+				}
+				result = state.sample(rows, checked, force)
+				nextList = checked.Add(5 * time.Minute)
+				if !active {
+					nextList = checked.Add(fallback)
+				}
+			}
 			last = time.Now()
 			if ctx.Err() != nil {
 				return
 			}
-			if down != d.engineDown && rows == nil {
-				state.failed = false
-			}
-			result := state.sample(rows, last, force)
 			down = d.engineDown
 			if result != nil && !result.Successful && down {
 				result.Data = "engine"
@@ -309,7 +364,7 @@ func (d *dockerSession) loop(ctx context.Context, mode <-chan bool, dirty <-chan
 			if result != nil && send(result) != nil {
 				return
 			}
-			d.pulse.Store(&dockerPulse{state.seq, last, !active})
+			d.pulse.Store(&dockerPulse{state.seq, checked, !active})
 			if state.failed {
 				schedule(retry)
 				retry = min(2*retry, time.Minute)
@@ -317,10 +372,7 @@ func (d *dockerSession) loop(ctx context.Context, mode <-chan bool, dirty <-chan
 			}
 			retry = 2 * time.Second
 			force = false
-			interval := 5 * time.Minute
-			if !active {
-				interval = fallback
-			}
+			interval := time.Until(nextList)
 			if d.startRetry > 0 {
 				interval = min(interval, d.startRetry)
 			}

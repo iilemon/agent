@@ -154,3 +154,19 @@ func (s *Signals) Backfill(ctx context.Context, socket string, proxy bool, rows 
 	}
 	return max(time.Second, time.Until(next))
 }
+
+// VisitStarts never publishes an unverified timestamp. The sampler already
+// owns the current list. A retry needs only the newly completed entries.
+func (s *Signals) VisitStarts(rows []Container, apply func(int, int64)) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.connected {
+		return false
+	}
+	for i, r := range rows {
+		if e := s.starts[r.ID]; r.State == "running" && e != nil && e.started > 0 && e.started >= r.Created && e.started != r.Started {
+			apply(i, e.started)
+		}
+	}
+	return true
+}

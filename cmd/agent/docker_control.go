@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"github.com/nezhahq/agent/pkg/dockerdiscovery"
 	pb "github.com/nezhahq/agent/proto"
 	"os"
@@ -15,7 +16,7 @@ func controlEnabled(o dockerOffer) bool {
 	values := o.header.Get("nezha-docker-control")
 	return runtime.GOOS == "linux" && !proxy && filepath.IsAbs(o.socket) && os.Getenv("NDM_DOCKER_SOCKET") == o.socket && len(values) == 1 && values[0] == "1" && !loadRuntimeConfig().DisableCommandExecute
 }
-func (d *dockerSession) manage(tasks *requestTaskSession, o dockerOffer) {
+func (d *dockerSession) manage(tasks *requestTaskSession, o dockerOffer, dirty chan<- struct{}) {
 	var controller dockerdiscovery.Controller
 	ctx := tasks.Context()
 	for {
@@ -27,8 +28,14 @@ func (d *dockerSession) manage(tasks *requestTaskSession, o dockerOffer) {
 			if tasks.Send(&pb.TaskResult{Type: controlType, Data: result, Successful: true}) != nil {
 				return
 			}
+			// A preview does not change the inventory. Reconcile actual
+			// attempts with the same coalesced hint as a Docker event.
+			var reply dockerdiscovery.DockerReply
+			if json.Unmarshal([]byte(result), &reply) == nil && (reply.Code == "preview" || reply.Code == "refused" || reply.Code == "conflict") {
+				continue
+			}
 			select {
-			case d.resync <- struct{}{}:
+			case dirty <- struct{}{}:
 			default:
 			}
 		}

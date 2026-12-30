@@ -1,0 +1,123 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/nezhahq/agent/pkg/dockerdiscovery"
+	pb "github.com/nezhahq/agent/proto"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+func TestDockerTransportLease(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("unix socket")
+	}
+	socket := filepath.Join(t.TempDir(), "s")
+	t.Setenv("NDM_DOCKER_PROXY", socket)
+	l, e := net.Listen("unix", socket)
+	if e != nil {
+		t.Fatal(e)
+	}
+	h := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	})}
+	go h.Serve(l)
+	defer h.Close()
+	var c dockerContinuity
+	defer c.close()
+	first := func() *dockerWatch {
+		w := c.acquire(socket, &dockerSession{signals: true})
+		select {
+		case up := <-w.mode:
+			if !up {
+				t.Fatal("no stream")
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timeout")
+		}
+		return w
+	}
+	w := first()
+	c.disconnect(io.EOF)
+	d := &dockerSession{signals: true}
+	if c.acquire(socket, d) != w || !d.resumed {
+		t.Fatal("lost warm subscription")
+	}
+	c.disconnect(status.Error(codes.PermissionDenied, "denied"))
+	if c.watch != nil {
+		t.Fatal("revoked")
+	}
+	w = first()
+	c.disconnect(io.EOF)
+	if c.acquire(socket, &dockerSession{}) == w {
+		t.Fatal("legacy reuse")
+	}
+	c.close()
+	w = first()
+	c.disconnect(io.EOF)
+	if err := os.Rename(socket, socket+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if c.acquire(socket, &dockerSession{signals: true}) == w {
+		t.Fatal("changed socket")
+	}
+}
+
+func TestDockerEditCompatibility(t *testing.T) {
+	for _, capable := range []bool{false, true} {
+		s := dockerSender{compact: true, timeEdit: capable}
+		row := dockerdiscovery.Container{ID: "a", Image: "demo", State: "running"}
+		sample := func() *pb.TaskResult { return s.sample([]dockerdiscovery.Container{row}, time.Now(), false) }
+		sample()
+		for _, stamp := range []int64{55, 0} {
+			row.Started = stamp
+			var f dockerFrame
+			if json.Unmarshal([]byte(sample().Data), &f) != nil || sample() != nil {
+				t.Fatal("duplicate")
+			}
+			if capable {
+				e := f.Edit["a"]
+				if e.Started == nil || *e.Started != stamp || f.Upsert != nil {
+					t.Fatal("edit")
+				}
+			} else if len(f.Upsert) != 1 || f.Upsert[0].Started != stamp {
+				t.Fatal("fallback")
+			}
+		}
+	}
+}
+
+func TestDockerRefillDoesNotRenewInventory(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		mode := make(chan bool, 1)
+		mode <- true
+		reads, fills := 0, 0
+		d := &dockerSession{startRetry: time.Second, refill: func(*dockerSender) (dockerFrame, bool) { fills++; return dockerFrame{}, true }}
+		go d.loop(ctx, mode, nil, func() []dockerdiscovery.Container { reads++; return []dockerdiscovery.Container{} }, func(*pb.TaskResult) error { return nil })
+		time.Sleep(299 * time.Second)
+		synctest.Wait()
+		if reads != 1 || fills != 299 || d.heartbeat(time.Now()) != "1:299:e" {
+			t.Fatal(reads, fills)
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if reads != 2 {
+			t.Fatal("lost periodic check")
+		}
+	})
+}

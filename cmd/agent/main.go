@@ -274,6 +274,8 @@ func run() {
 	var err error
 	var dashboardBootTimeReceipt *pb.Uint64Receipt
 	var conn *grpc.ClientConn
+	var localDocker dockerContinuity
+	defer localDocker.close()
 
 	retry := func() {
 		initialized = false
@@ -314,7 +316,7 @@ func run() {
 			activeSession.CompareAndSwap(session, nil)
 			graceContext, cancelGrace := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancelGrace()
-			reconnectAfterSessionExit(session, sessionShutdown{graceContext: graceContext, cause: cause}, retry)
+			reconnectAfterSessionExit(session, sessionShutdown{graceContext: graceContext, cause: cause}, func() { localDocker.disconnect(cause); retry() })
 		}
 
 		config := loadRuntimeConfig()
@@ -322,7 +324,7 @@ func run() {
 		// 要好几秒，算进 RPC 的 10 秒期限里会让第一次上报必然超时并重连。
 		hostInfo := monitor.GetHost(config).PB()
 		timeOutCtx, cancel := context.WithTimeout(session.streamContext, 10*time.Second)
-		extension := dockerOffer{socket: discoverySocket()}
+		extension := dockerOffer{socket: discoverySocket(), local: &localDocker}
 		dashboardBootTimeReceipt, err = extension.report(client, timeOutCtx, hostInfo)
 		if err != nil {
 			printf("上报系统信息失败: %v", err)

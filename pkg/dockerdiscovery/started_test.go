@@ -232,3 +232,25 @@ func TestDockerStartLimits(t *testing.T) {
 		t.Fatal("unbounded reads")
 	}
 }
+
+func TestParkedEvents(t *testing.T) {
+	var s Signals
+	s.subscribed()
+	id := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	s.starts = map[string]*startEntry{id: {started: 1}}
+	s.byID = map[string]signalState{id: {crash: true}}
+	stopped := false
+	if !s.Park(func() { stopped = true }) || s.byID != nil {
+		t.Fatal("alert leak")
+	}
+	s.observe([]byte(`{"Type":"container","Action":"start","Actor":{"ID":"` + id + `"}}`))
+	if !s.Resume() || len(s.starts) != 0 || stopped {
+		t.Fatal("offline restart")
+	}
+	s.Park(func() { stopped = true })
+	s.disconnected()
+	s.subscribed()
+	if !stopped || s.Resume() {
+		t.Fatal("lost continuity")
+	}
+}
