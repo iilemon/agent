@@ -20,12 +20,11 @@ func projectFixture(t *testing.T) *projectFile {
 	if os.WriteFile(path, []byte("old"), 0600) != nil {
 		t.Fatal("create")
 	}
-	t.Setenv("NDM_COMPOSE_ROOT", root)
-	t.Setenv("NDM_COMPOSE_SINGLE_WRITER", "")
+	t.Setenv("NDM_COMPOSE_ROOT", "")
 	if openProject(path) != nil {
-		t.Fatal("missing exclusive writer consent")
+		t.Fatal("empty root must disable editing")
 	}
-	t.Setenv("NDM_COMPOSE_SINGLE_WRITER", "1")
+	t.Setenv("NDM_COMPOSE_ROOT", root)
 	f := openProject(path)
 	if f == nil {
 		t.Fatal("fixture")
@@ -71,13 +70,121 @@ func TestControlProjectGuards(t *testing.T) {
 			case "hardlink":
 				err = os.Link(f.path, f.path+".old")
 			case "revoke":
-				t.Setenv("NDM_COMPOSE_SINGLE_WRITER", "0")
+				t.Setenv("NDM_COMPOSE_ROOT", "")
 			}
 			if err != nil {
 				t.Fatal(err)
 			}
 			if f.matches(f.after) || f.swap(true) {
 				t.Fatal("overwrote drift")
+			}
+		})
+	}
+}
+
+func TestControlAutomaticProject(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("NDM_COMPOSE_ROOT", "")
+	os.Unsetenv("NDM_COMPOSE_ROOT")
+	root := filepath.Join(home, "projects")
+	dir := filepath.Join(root, "sample")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "compose.yaml")
+	const spec = "services:\n  worker:\n    image: lab:local\n    command: [sleep, \"10\"]\n    network_mode: none\n    restart: \"no\"\n"
+	if err := os.WriteFile(path, []byte(spec), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const p = "com.docker.compose."
+	for _, tc := range []struct {
+		mode string
+		want bool
+	}{
+		{"auto", true}, {"explicit", true}, {"unclean-root", false}, {"wrong-root", false}, {"disabled", false},
+		{"relative-root", false}, {"project-alias", false}, {"wrong-file", false}, {"forged", false},
+		{"name", false}, {"duplicate", false}, {"command", false}, {"live-policy", false}, {"hash", false},
+		{"image-id", false}, {"tag", false}, {"different-service", false}, {"bad-ancestor", false},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			op := DockerOperation{ID: strings.Repeat("a", 64), Name: "sample-worker-1", Action: "policy", Value: "always"}
+			labels := map[string]string{p + "project": "sample", p + "service": "worker", p + "project.working_dir": dir, p + "project.config_files": path, p + "oneoff": "False", p + "container-number": "1", p + "config-hash": strings.Repeat("b", 64)}
+			info := inspection{ID: op.ID, Name: "/" + op.Name, Image: "sha256:" + strings.Repeat("c", 64)}
+			info.State.Status = "running"
+			info.HostConfig.NetworkMode = "none"
+			info.HostConfig.RestartPolicy.Name = "no"
+			info.Config.Cmd = []string{"sleep", "10"}
+			info.Config.Labels = labels
+			image := map[string]any{"Id": info.Image, "RepoTags": []string{"lab:local"}}
+			row := map[string]any{"Id": op.ID, "Names": []string{info.Name}, "ImageID": info.Image, "Labels": labels}
+			rows := []map[string]any{row}
+			switch tc.mode {
+			case "explicit":
+				t.Setenv("NDM_COMPOSE_ROOT", root)
+			case "unclean-root":
+				t.Setenv("NDM_COMPOSE_ROOT", root+"/.")
+			case "wrong-root":
+				t.Setenv("NDM_COMPOSE_ROOT", home)
+			case "disabled":
+				t.Setenv("NDM_COMPOSE_ROOT", "")
+			case "relative-root":
+				t.Setenv("NDM_COMPOSE_ROOT", "projects")
+			case "project-alias":
+				labels[p+"project.working_dir"] = dir + "/."
+			case "wrong-file":
+				labels[p+"project.config_files"] = path + ",override.yaml"
+			case "forged":
+				row["ID"] = strings.Repeat("d", 64)
+				delete(row, "Id")
+			case "name":
+				row["Names"] = []string{"/different"}
+			case "duplicate":
+				rows = append(rows, row)
+			case "command":
+				info.Config.Cmd[1] = "20"
+			case "live-policy":
+				info.HostConfig.RestartPolicy.Name = "unless-stopped"
+			case "hash":
+				labels[p+"config-hash"] = "unknown"
+			case "image-id":
+				image["Id"] = "sha256:" + strings.Repeat("e", 64)
+			case "tag":
+				image["RepoTags"] = []string{"lab:moved"}
+			case "different-service":
+				row["Labels"] = map[string]string{p + "project": "sample", p + "service": "neighbor"}
+			case "bad-ancestor":
+				t.Setenv("NDM_COMPOSE_ROOT", root)
+				if err := os.Chmod(home, 0770); err != nil {
+					t.Fatal(err)
+				}
+				defer os.Chmod(home, 0700)
+			}
+			h := scriptedEngine(func(r *http.Request) (int, any) {
+				if r.Method != "GET" {
+					t.Fatal("preview attempted mutation")
+				}
+				switch r.URL.RequestURI() {
+				case "/containers/" + op.ID + "/json":
+					return 200, info
+				case "/images/" + info.Image + "/json":
+					return 200, image
+				case "/containers/json?all=1":
+					return 200, rows
+				default:
+					t.Fatalf("unexpected request %s", r.URL)
+					return 404, nil
+				}
+			})
+			x := change{DockerOperation: op}
+			if ok := x.prepare(engine{&http.Client{Transport: h}, t.Context(), func() bool { return true }}); ok != tc.want {
+				t.Fatalf("preview=%v", ok)
+			}
+			if tc.want && (x.file == nil || !strings.Contains(string(x.file.after), "always")) {
+				t.Fatal("no project edit")
+			}
+			if b, err := os.ReadFile(path); err != nil || string(b) != spec {
+				t.Fatal("preview changed file")
 			}
 		})
 	}

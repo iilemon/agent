@@ -65,28 +65,35 @@ func TestDockerAutomaticReadAndWriteSeparation(t *testing.T) {
 	old := runtimeConfigSnapshot.Load()
 	defer runtimeConfigSnapshot.Store(old)
 	publishRuntimeConfig(model.AgentConfig{})
-	t.Setenv("NDM_DOCKER_CONTROL", "1")
 	t.Setenv("NDM_DOCKER_PROXY", "")
 	t.Setenv("NDM_DOCKER_SOCKET", "/tmp/lab.sock")
 	o := dockerOffer{socket: "/tmp/lab.sock", header: metadata.Pairs("nezha-docker-control", "1", dockerCapability, "1", dockerDeltaCapability, "2")}
 	check := func(want bool) {
 		t.Helper()
 		md, _ := metadata.FromOutgoingContext(o.context(t.Context()))
-		if controlEnabled(o) != want || (len(md.Get("nezha-docker-control")) == 1) != want || !discoveryAccepted(md, discoverySocket()) {
-			t.Fatalf("invalid upgrade negotiation %v", md)
+		if controlEnabled(o) != want || (len(md.Get("nezha-docker-control")) == 1) != want || !discoveryAccepted(md, o.socket) {
+			t.Fatalf("invalid control negotiation %v", md)
 		}
 	}
 	if controlEnabled(o) || discoverySocket() != "" {
 		t.Fatal("proxy bypass")
 	}
 	os.Unsetenv("NDM_DOCKER_PROXY")
-	os.Unsetenv("NDM_DOCKER_CONTROL")
-	check(false)
+	check(true)
+	os.Unsetenv("NDM_DOCKER_SOCKET")
+	o.socket = "/var/run/docker.sock"
+	check(true)
+	t.Setenv("NDM_DOCKER_SOCKET", "")
+	if controlEnabled(o) || discoverySocket() != "" {
+		t.Fatal("disabled source")
+	}
+	o.socket = "/tmp/lab.sock"
+	t.Setenv("NDM_DOCKER_SOCKET", o.socket)
 	for _, v := range []string{"", "true", "0", " 1"} {
-		t.Setenv("NDM_DOCKER_CONTROL", v)
+		o.header.Set("nezha-docker-control", v)
 		check(false)
 	}
-	t.Setenv("NDM_DOCKER_CONTROL", "1")
+	o.header.Set("nezha-docker-control", "1")
 	check(true)
 	o.header.Delete(dockerDeltaCapability)
 	check(false)
@@ -97,12 +104,10 @@ func TestDockerAutomaticReadAndWriteSeparation(t *testing.T) {
 	t.Setenv("NDM_DOCKER_PROXY", o.socket)
 	check(false)
 	os.Unsetenv("NDM_DOCKER_PROXY")
-	t.Setenv("NDM_DOCKER_CONTROL", "0")
+	o.header.Set("nezha-docker-control", "1", "1")
 	check(false)
-	t.Setenv("NDM_DOCKER_CONTROL", "1")
-	if !controlEnabled(o) {
-		t.Fatal("missing capability")
-	}
+	o.header.Set("nezha-docker-control", "1")
+	check(true)
 	publishRuntimeConfig(model.AgentConfig{DisableCommandExecute: true})
 	check(false)
 	if controlEnabled(o) || discoverySocket() != o.socket {

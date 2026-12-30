@@ -5,7 +5,6 @@ import (
 	"github.com/nezhahq/agent/pkg/dockerdiscovery"
 	pb "github.com/nezhahq/agent/proto"
 	"os"
-	"path/filepath"
 	"runtime"
 )
 
@@ -14,10 +13,8 @@ const controlType = 0x444f4303
 func controlEnabled(o dockerOffer) bool {
 	_, proxy := os.LookupEnv("NDM_DOCKER_PROXY")
 	values := o.header.Get("nezha-docker-control")
-	// Older read-only installations also set NDM_DOCKER_SOCKET. Never treat
-	// the transport choice itself as consent to manage the engine.
-	return runtime.GOOS == "linux" && !proxy && os.Getenv("NDM_DOCKER_CONTROL") == "1" &&
-		filepath.IsAbs(o.socket) && os.Getenv("NDM_DOCKER_SOCKET") == o.socket &&
+	socket, _ := directSocket()
+	return runtime.GOOS == "linux" && !proxy && o.socket == socket &&
 		discoveryAccepted(o.header, o.socket) && dockerDeltaAccepted(o.header) &&
 		len(values) == 1 && values[0] == "1" && !loadRuntimeConfig().DisableCommandExecute
 }

@@ -8,8 +8,8 @@ Hiding containers in a UI does **not** turn collection off.
 | Local selection, in precedence order | Result |
 | --- | --- |
 | `NDM_DOCKER_PROXY` is set, including an empty value | Only this local Unix path can be used. An empty value disables discovery. No fallback, no control. |
-| `NDM_DOCKER_SOCKET` is set | Use this explicit local Unix path. Existing installations remain read-only unless control is separately enabled. An empty value disables discovery. |
-| Neither is set | Offer discovery if the Linux default socket exists. Never advertise control through this selection. |
+| `NDM_DOCKER_SOCKET` is set | Use this local Unix path. An empty value disables discovery and control. |
+| Neither is set | Use the Linux default socket if present. |
 
 ## Least privilege
 
@@ -46,17 +46,17 @@ and Unix seconds, never full Inspect documents. It does not forward client
 headers or arbitrary Docker requests. A proxy without start-time support may
 leave uptime unknown. An invalid lifecycle stream invalidates cached times.
 
-## Upgrade and local consent
+## Management
 
-Upgrade with control unset. Keep old explicit socket configurations unchanged
-for application-level read-only use. A direct agent process still has the
-OS privileges of the raw socket. Prefer the proxy for an enforced boundary.
-`DisableCommandExecute` prevents management without disabling discovery.
+On Linux a compatible Agent and Dashboard negotiate management automatically
+when the agent can use the default or configured local Docker socket and
+commands are allowed. This grants no new OS permissions. For read-only access
+use the isolated proxy or set `DisableCommandExecute`. A direct agent retains
+the OS privileges of its socket.
 
 Control requires **all** of the following at the same time.
 
-* Linux, no proxy variable, an explicit absolute `NDM_DOCKER_SOCKET`, and
-  exactly `NDM_DOCKER_CONTROL=1` on the agent.
+* Linux, no proxy variable and an absolute local engine socket.
 * Command execution permitted locally, current discovery and delta
   negotiation, a control-capable dashboard, and server-side administrator
   authorization. An old peer cannot enable management.
@@ -65,22 +65,26 @@ Control requires **all** of the following at the same time.
   removal, volume removal or generic command forwarding is provided.
 
 Apply environment changes by restarting the agent after resolving in-flight
-requests. To revoke control remove the opt-in and reconnect. Old plans are
-not reusable. Do not interrupt recovery to switch versions.
+requests. Old plans are not reusable. Do not interrupt recovery to switch versions.
 
 ### Compose files
 
-File edits additionally require a dedicated absolute `NDM_COMPOSE_ROOT`
-and `NDM_COMPOSE_SINGLE_WRITER=1`. Leave that flag **unset** if any other
-writer, deployment tool or synchronizer can change the tree. It is an
-operator assertion of exclusive ownership. Directory flock only coordinates
-cooperating processes. Atomic rename is not a conditional update against
-an arbitrary writer. Use a local filesystem supporting flock and atomic
-same-directory rename under trusted parents. The agent user must own the
-root, project directory and single regular `<project>/compose.yaml`. Neither
-directory may be group- or world-writable. The file must be mode 0600,
-unlinked elsewhere, at most 64 KiB and free of symlinks. Only the supported
-simple single-file service subset can be edited. The file can be reformatted.
+Only a requested edit examines a project. Automatic candidates are
+`<project>/compose.yaml` under `$HOME/projects`, `$HOME/compose`,
+`/srv/compose` or `/opt/compose`. An explicit `NDM_COMPOSE_ROOT` replaces
+these choices with one absolute directory. An empty value disables file edits.
+
+Both modes require trusted parents and agent ownership of the root, project
+directory and file. Neither directory may be group- or world-writable. The
+single regular file must be mode 0600, unlinked elsewhere, at most 64 KiB
+and free of symlinks. The standard `<project>-<service>-1` name and Compose
+metadata must agree with a unique engine list entry, immutable local image,
+command, network, limits, bindings and policy at preview and confirmation.
+An unsupported project or inconsistent evidence refuses that edit.
+
+Use a local filesystem supporting directory flock and atomic same-directory
+rename. Exclude concurrent writers. Advisory locks cannot prevent an external
+tool ignoring the lock from overwriting a file. YAML may be reformatted.
 The agent never runs Compose or updates a stack. File changes and the engine
 are not an atomic transaction. No persistent backup or crash journal is made.
 
@@ -104,7 +108,7 @@ exit only. The engine may still be stopping after an HTTP timeout.
   until the intended state is confirmed. An ambiguous result may leave the
   proposed file in place. Restore consistency under exclusive local control
   before making a fresh plan or rolling back binaries.
-* Before downgrading, revoke the local opt-in, resolve outstanding outcomes
+* Before downgrading, suspend management, resolve outstanding outcomes
   and restore the matching agent configuration. Do not assume a historic
-  branch name or previous version honors the current opt-in. Use the isolated
+  branch name or previous version guarantees read-only behavior. Use the isolated
   read proxy and deny command execution to retain an enforced read boundary.

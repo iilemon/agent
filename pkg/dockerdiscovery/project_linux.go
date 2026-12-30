@@ -14,8 +14,7 @@ import (
 	"syscall"
 )
 
-// Project names are not paths. Only one explicit root and one conventional
-// file are supported. Labels alone never designate a writable file.
+// Project names are not paths. Labels alone never designate a writable file.
 var projectName = regexp.MustCompile("^[a-z0-9][a-z0-9_-]*$")
 
 type projectSpec struct {
@@ -40,22 +39,51 @@ func trusted(path string, dir bool) bool {
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	return ok && int(st.Uid) == os.Geteuid() && (dir || st.Nlink == 1 && fi.Mode().Perm() == 0600)
 }
+
+// Derive the candidate roots locally. An explicit root replaces the list,
+// never the ownership, identity, schema or live engine checks.
+func projectRoot(root string) bool {
+	if !filepath.IsAbs(root) || root == "/" || filepath.Clean(root) != root {
+		return false
+	}
+	if explicit, set := os.LookupEnv("NDM_COMPOSE_ROOT"); set {
+		return explicit == root
+	}
+	home, _ := os.UserHomeDir()
+	return root == "/srv/compose" || root == "/opt/compose" ||
+		filepath.IsAbs(home) && home != "/" && (root == filepath.Join(home, "projects") || root == filepath.Join(home, "compose"))
+}
+
 func safePath(path string) bool {
-	root := filepath.Dir(filepath.Dir(path))
-	real, err := filepath.EvalSymlinks(path)
-	return err == nil && real == path && filepath.IsAbs(root) && root != "/" && trusted(root, true) && trusted(filepath.Dir(path), true) && trusted(path, false)
+	dir := filepath.Dir(path)
+	root := filepath.Dir(dir)
+	if filepath.Base(path) != "compose.yaml" || !projectName.MatchString(filepath.Base(dir)) || filepath.Clean(path) != path || !projectRoot(root) {
+		return false
+	}
+	// Reject symlinks and replaceable parents, including above the chosen
+	// root. A root-owned sticky temporary ancestor protects private children.
+	for parent := filepath.Dir(root); parent != "/"; parent = filepath.Dir(parent) {
+		info, err := os.Lstat(parent)
+		if err != nil || !info.IsDir() {
+			return false
+		}
+		uid := int(info.Sys().(*syscall.Stat_t).Uid)
+		if uid != 0 && uid != os.Geteuid() || info.Mode()&0022 != 0 && (uid != 0 || info.Mode()&os.ModeSticky == 0) {
+			return false
+		}
+	}
+	return trusted(root, true) && trusted(dir, true) && trusted(path, false)
 }
 func (x *change) project(e engine) bool {
-	root := os.Getenv("NDM_COMPOSE_ROOT")
 	labels := x.info.Config.Labels
 	const p = "com.docker.compose."
 	name, service := labels[p+"project"], labels[p+"service"]
-	if !filepath.IsAbs(root) || filepath.Clean(root) != root || !projectName.MatchString(name) || !projectName.MatchString(service) || labels[p+"container-number"] != "1" || labels[p+"oneoff"] != "False" && labels[p+"oneoff"] != "false" || labels[p+"config-hash"] == "" {
+	if !projectName.MatchString(name) || !projectName.MatchString(service) || labels[p+"container-number"] != "1" || labels[p+"oneoff"] != "False" && labels[p+"oneoff"] != "false" || !validID(labels[p+"config-hash"]) {
 		return false
 	}
-	dir := filepath.Join(root, name)
+	dir := labels[p+"project.working_dir"]
 	path := filepath.Join(dir, "compose.yaml")
-	if labels[p+"project.working_dir"] != dir || labels[p+"project.config_files"] != path || !safePath(path) {
+	if dir != filepath.Dir(path) || filepath.Base(dir) != name || labels[p+"project.config_files"] != path || x.Name != name+"-"+service+"-1" {
 		return false
 	}
 	file := openProject(path)
@@ -78,8 +106,11 @@ func (x *change) project(e engine) bool {
 		return false
 	}
 	// Look up a local immutable image ID only. No pull, build or CLI invocation.
-	var image struct{ RepoTags, RepoDigests []string }
-	if !strings.HasPrefix(x.info.Image, "sha256:") || !validID(strings.TrimPrefix(x.info.Image, "sha256:")) || !e.call("GET", "/images/"+x.info.Image+"/json", nil, &image) {
+	var image struct {
+		ID                    string
+		RepoTags, RepoDigests []string
+	}
+	if !strings.HasPrefix(x.info.Image, "sha256:") || !validID(strings.TrimPrefix(x.info.Image, "sha256:")) || !e.call("GET", "/images/"+x.info.Image+"/json", nil, &image) || image.ID != x.info.Image {
 		return false
 	}
 	same := v.Image == x.info.Image
@@ -90,8 +121,9 @@ func (x *change) project(e engine) bool {
 		return false
 	}
 	var rows []struct {
-		ID     string
-		Labels map[string]string
+		ID, ImageID string
+		Names       []string
+		Labels      map[string]string
 	}
 	if !e.call("GET", "/containers/json?all=1", nil, &rows) || rows == nil {
 		return false
@@ -99,7 +131,8 @@ func (x *change) project(e engine) bool {
 	seen := false
 	for _, r := range rows {
 		if r.Labels[p+"project"] == name && r.Labels[p+"service"] == service {
-			if r.ID != x.ID {
+			if seen || r.ID != x.ID || r.ImageID != x.info.Image || len(r.Names) != 1 || r.Names[0] != "/"+x.Name ||
+				r.Labels[p+"project.working_dir"] != dir || r.Labels[p+"project.config_files"] != path || r.Labels[p+"config-hash"] != labels[p+"config-hash"] {
 				return false
 			}
 			seen = true
@@ -185,9 +218,12 @@ func (x *change) project(e engine) bool {
 	return true
 }
 
-// flock coordinates cooperating writers only. A dedicated single-writer
-// directory must be explicitly declared in addition to the project root.
+// flock coordinates cooperating writers only. Recheck file identity and
+// contents across the preview, confirmation, replacement and recovery.
 func openProject(path string) *projectFile {
+	if !safePath(path) {
+		return nil
+	}
 	f := &projectFile{path: path}
 	f.directory, _ = os.Lstat(filepath.Dir(path))
 	f.source, _ = os.Lstat(path)
@@ -202,7 +238,7 @@ func openProject(path string) *projectFile {
 }
 
 func (f *projectFile) read() []byte {
-	if os.Getenv("NDM_COMPOSE_SINGLE_WRITER") != "1" || os.Getenv("NDM_COMPOSE_ROOT") != filepath.Dir(filepath.Dir(f.path)) || !safePath(f.path) {
+	if !safePath(f.path) {
 		return nil
 	}
 	dir, err := os.Lstat(filepath.Dir(f.path))
