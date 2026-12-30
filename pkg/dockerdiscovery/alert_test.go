@@ -43,6 +43,12 @@ func TestAlertEvidence(t *testing.T) {
 	if len(strings.Fields(rows[0].Restarts)) != 3 {
 		t.Fatal("automatic restart")
 	}
+	event("die", 1)
+	now = now.Add(2 * time.Minute)
+	event("start", 0)
+	if len(strings.Fields(rows[0].Restarts)) != 3 {
+		t.Fatal("late manual start")
+	}
 	event("oom", 0)
 	event("die", 137)
 	if !rows[0].Crash {

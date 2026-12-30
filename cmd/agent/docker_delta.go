@@ -65,6 +65,7 @@ type dockerEdit struct {
 	Health string `json:"h,omitempty"`
 }
 type dockerFrame struct {
+	Epoch   uint64                       `json:"epoch,omitempty"`
 	Sampled int64                        `json:"sampled,omitempty"`
 	Edit    map[string]dockerEdit        `json:"edit,omitempty"`
 	Full    *[]dockerdiscovery.Container `json:"full,omitempty"`
@@ -73,6 +74,7 @@ type dockerFrame struct {
 }
 
 type dockerSender struct {
+	epoch   uint64
 	compact bool
 	seq     uint64
 	last    []dockerdiscovery.Container
@@ -148,7 +150,7 @@ func (s *dockerSender) sample(rows []dockerdiscovery.Container, now time.Time, f
 		if s.compact && len(frame.Upsert) > 1 {
 			frame.Upsert = *packImages(frame.Upsert)
 		}
-		// Include a clock reference only in reports carrying observed starts.
+		// Include a clock reference only in reports carrying observed event evidence.
 		for _, row := range rows {
 			if row.Started != 0 || row.Restarts != "" || row.Crash {
 				frame.Sampled = now.Unix()
@@ -158,9 +160,12 @@ func (s *dockerSender) sample(rows []dockerdiscovery.Container, now time.Time, f
 				break
 			}
 		}
+		if frame.Full != nil {
+			frame.Epoch = s.epoch
+		}
 		data, _ = json.Marshal(frame)
 		if len(data) > 512<<10 {
-			frame = dockerFrame{Full: &rows, Sampled: frame.Sampled}
+			frame = dockerFrame{Full: &rows, Sampled: frame.Sampled, Epoch: s.epoch}
 			if s.compact {
 				frame.Full = packImages(rows)
 			}
@@ -230,6 +235,9 @@ func (d *dockerSession) loop(ctx context.Context, mode <-chan bool, dirty <-chan
 	case <-ctx.Done():
 		return
 	}
+	if d.alerts && active {
+		state.epoch = 1
+	}
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	var due, last time.Time
@@ -251,6 +259,13 @@ func (d *dockerSession) loop(ctx context.Context, mode <-chan bool, dirty <-chan
 			return
 		case up := <-mode:
 			active = up
+			if d.alerts {
+				if up {
+					state.epoch = state.seq + 1
+				} else {
+					state.epoch = 0
+				}
+			}
 			if up {
 				force = true
 			}

@@ -65,7 +65,7 @@ func (s *Signals) observeAt(line []byte, now time.Time) {
 	switch e.Action {
 	case "start":
 		// Automatic restarts normally have no explicit restart event.
-		if v.died && !v.manual {
+		if v.died && !v.manual && e.TimeNano-v.last <= int64(90*time.Second) {
 			times := strings.Fields(v.restarts)
 			times = append(times, strconv.FormatInt(e.TimeNano/1e9, 10))
 			v.restarts = strings.Join(times[max(0, len(times)-16):], " ")
