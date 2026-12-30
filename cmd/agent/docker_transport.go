@@ -21,6 +21,7 @@ func (o *dockerOffer) report(client pb.NezhaServiceClient, ctx context.Context, 
 	if !filepath.IsAbs(o.socket) {
 		return client.ReportSystemInfo2(ctx, host)
 	}
+	ctx = metadata.AppendToOutgoingContext(ctx, "nezha-docker-keys", "1")
 	return client.ReportSystemInfo2(discoveryOffer(ctx, o.socket), host, grpc.Header(&o.header))
 }
 
@@ -30,6 +31,9 @@ func (o dockerOffer) context(ctx context.Context) context.Context {
 	}
 	if dockerDeltaAccepted(o.header) {
 		ctx = discoveryOffer(ctx, o.socket)
+		if o.shortKeys() {
+			ctx = metadata.AppendToOutgoingContext(ctx, "nezha-docker-keys", "1")
+		}
 		if controlEnabled(o) {
 			ctx = metadata.AppendToOutgoingContext(ctx, "nezha-docker-control", "1")
 		}
@@ -51,7 +55,7 @@ func (o dockerOffer) bind(s *connectionSession, stream pb.NezhaService_RequestTa
 	}
 	alerts := o.header.Get("nezha-docker-alerts")
 	network := o.header.Get("nezha-docker-network")
-	d := &dockerSession{alerts: len(alerts) == 1 && alerts[0] == "1", network: len(network) == 1 && network[0] == "1", signals: signalsAccepted(o.header), compact: compactAccepted(o.header), resync: make(chan struct{}, 1)}
+	d := &dockerSession{shortKeys: o.shortKeys(), alerts: len(alerts) == 1 && alerts[0] == "1", network: len(network) == 1 && network[0] == "1", signals: signalsAccepted(o.header), compact: compactAccepted(o.header), resync: make(chan struct{}, 1)}
 	if controlEnabled(o) {
 		d.ops = make(chan string, 1)
 	}
@@ -95,4 +99,9 @@ func (s *dockerStream) Send(r *pb.TaskResult) error {
 		r.Data = s.state.heartbeat(time.Now())
 	}
 	return s.NezhaService_RequestTaskClient.Send(r)
+}
+
+func (o dockerOffer) shortKeys() bool {
+	v := o.header.Get("nezha-docker-keys")
+	return len(v) == 1 && v[0] == "1" && dockerDeltaAccepted(o.header)
 }

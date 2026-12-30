@@ -30,6 +30,7 @@ func signalsAccepted(md metadata.MD) bool {
 }
 
 type dockerSession struct {
+	shortKeys          bool
 	alerts, engineDown bool
 	network            bool
 	signals            bool
@@ -75,12 +76,13 @@ type dockerFrame struct {
 }
 
 type dockerSender struct {
-	epoch   uint64
-	compact bool
-	seq     uint64
-	last    []dockerdiscovery.Container
-	fullAt  time.Time
-	failed  bool
+	shortKeys bool
+	epoch     uint64
+	compact   bool
+	seq       uint64
+	last      []dockerdiscovery.Container
+	fullAt    time.Time
+	failed    bool
 }
 
 // A ^ prefix is outside Docker's image alphabet. References are local to one
@@ -185,6 +187,9 @@ func (s *dockerSender) sample(rows []dockerdiscovery.Container, now time.Time, f
 		s.fullAt = now
 	}
 	s.seq++
+	if s.shortKeys {
+		data = dockerKeys(data)
+	}
 	s.last = rows
 	s.failed = false
 	return &pb.TaskResult{Type: dockerReportV2, Id: s.seq, Successful: true, Data: string(data)}
@@ -229,7 +234,7 @@ func (d *dockerSession) run(tasks *requestTaskSession, socket string) {
 // check earlier; a continuous burst cannot postpone it. Failed reads never
 // become removals, and subscriptions are restored independently.
 func (d *dockerSession) loop(ctx context.Context, mode <-chan bool, dirty <-chan struct{}, read func() []dockerdiscovery.Container, send func(*pb.TaskResult) error) {
-	state := dockerSender{compact: d.compact}
+	state := dockerSender{shortKeys: d.shortKeys, compact: d.compact}
 	var active, force, down bool
 	select {
 	case active = <-mode:
