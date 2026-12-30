@@ -27,23 +27,21 @@ func (o *dockerOffer) report(client pb.NezhaServiceClient, ctx context.Context, 
 }
 
 func (o dockerOffer) context(ctx context.Context) context.Context {
-	if !discoveryAccepted(o.header, o.socket) || !dockerDeltaAccepted(o.header) || !signalsAccepted(o.header) {
+	accepted := discoveryAccepted(o.header, o.socket)
+	if !accepted || !signalsAccepted(o.header) {
 		o.local.close()
 	}
-	if !discoveryAccepted(o.header, o.socket) {
+	if !accepted {
 		return ctx
 	}
-	if dockerDeltaAccepted(o.header) {
-		ctx = discoveryOffer(ctx, o.socket)
-		if o.shortKeys() {
-			ctx = metadata.AppendToOutgoingContext(ctx, "nezha-docker-keys", "1")
-		}
-		if controlEnabled(o) {
-			ctx = metadata.AppendToOutgoingContext(ctx, "nezha-docker-control", "1")
-		}
-		return ctx
+	ctx = discoveryOffer(ctx, o.socket)
+	if o.shortKeys() {
+		ctx = metadata.AppendToOutgoingContext(ctx, "nezha-docker-keys", "1")
 	}
-	return metadata.AppendToOutgoingContext(ctx, dockerCapability, "1")
+	if controlEnabled(o) {
+		ctx = metadata.AppendToOutgoingContext(ctx, "nezha-docker-control", "1")
+	}
+	return ctx
 }
 
 // Bind before starting either daemon. All results still pass through the
@@ -51,11 +49,6 @@ func (o dockerOffer) context(ctx context.Context) context.Context {
 func (o dockerOffer) bind(s *connectionSession, stream pb.NezhaService_RequestTaskClient) *requestTaskSession {
 	if !discoveryAccepted(o.header, o.socket) {
 		return s.bindRequestTask(stream)
-	}
-	if !dockerDeltaAccepted(o.header) {
-		tasks := s.bindRequestTask(stream)
-		s.startDaemon(func() { reportDocker(tasks, o.socket) })
-		return tasks
 	}
 	alerts := o.header.Get("nezha-docker-alerts")
 	network := o.header.Get("nezha-docker-network")

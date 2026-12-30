@@ -283,7 +283,6 @@ func (d *dockerSession) loop(ctx context.Context, mode <-chan bool, dirty <-chan
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	var due, last, checked, nextList time.Time
-	fallback := dockerPollInterval()
 	retry := time.Second * 2
 	schedule := func(delay time.Duration) {
 		when := time.Now().Add(delay)
@@ -354,7 +353,7 @@ func (d *dockerSession) loop(ctx context.Context, mode <-chan bool, dirty <-chan
 				result = state.sample(rows, checked, force)
 				nextList = checked.Add(5 * time.Minute)
 				if !active {
-					nextList = checked.Add(fallback)
+					nextList = checked.Add(30 * time.Second)
 				}
 			}
 			last = time.Now()

@@ -15,7 +15,7 @@ func controlEnabled(o dockerOffer) bool {
 	values := o.header.Get("nezha-docker-control")
 	socket, _ := directSocket()
 	return runtime.GOOS == "linux" && !proxy && o.socket == socket &&
-		discoveryAccepted(o.header, o.socket) && dockerDeltaAccepted(o.header) &&
+		discoveryAccepted(o.header, o.socket) &&
 		len(values) == 1 && values[0] == "1" && !loadRuntimeConfig().DisableCommandExecute
 }
 func (d *dockerSession) manage(tasks *requestTaskSession, o dockerOffer, dirty chan<- struct{}) {

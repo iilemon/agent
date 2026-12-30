@@ -1,9 +1,11 @@
 # Docker discovery and control on Linux
 
-Discovery and control are separate capabilities. A compatible dashboard must
-negotiate each connection. An older peer keeps the normal monitoring and task
-paths. No discovery flag on the dashboard is required for a compatible peer.
-Hiding containers in a UI does **not** turn collection off.
+Collection requires both `nezha-docker-discovery=1` and `nezha-docker-delta=2`
+on each connection. Missing, duplicate or unsupported capabilities leave the
+native monitoring and task streams unchanged. Control is negotiated separately.
+With events available, inventory is reconciled every five minutes. If the event
+stream fails the agent polls every 30 seconds until it reconnects. Hiding
+containers in a UI does **not** turn collection off.
 
 | Local selection, in precedence order | Result |
 | --- | --- |
@@ -59,7 +61,7 @@ Control requires **all** of the following at the same time.
 * Linux, no proxy variable and an absolute local engine socket.
 * Command execution permitted locally, current discovery and delta
   negotiation, a control-capable dashboard, and server-side administrator
-  authorization. An old peer cannot enable management.
+  authorization.
 * A new preview and confirmation for the exact object and operation. A
   delete also requires the container name and an exited object. No forced
   removal, volume removal or generic command forwarding is provided.
@@ -108,7 +110,3 @@ exit only. The engine may still be stopping after an HTTP timeout.
   until the intended state is confirmed. An ambiguous result may leave the
   proposed file in place. Restore consistency under exclusive local control
   before making a fresh plan or rolling back binaries.
-* Before downgrading, suspend management, resolve outstanding outcomes
-  and restore the matching agent configuration. Do not assume a historic
-  branch name or previous version guarantees read-only behavior. Use the isolated
-  read proxy and deny command execution to retain an enforced read boundary.
