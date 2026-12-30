@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -29,8 +30,9 @@ func signalsAccepted(md metadata.MD) bool {
 }
 
 type dockerSession struct {
-	network bool
-	signals bool
+	alerts, engineDown bool
+	network            bool
+	signals            bool
 
 	compact bool
 
@@ -125,7 +127,7 @@ func (s *dockerSender) sample(rows []dockerdiscovery.Container, now time.Time, f
 			for _, r := range rows {
 				prev, found := byID[r.ID]
 				if prev != r {
-					if s.compact && found && prev.Image == r.Image && prev.Created == r.Created && prev.Started == r.Started && prev.Mode == r.Mode && prev.Ports == r.Ports {
+					if s.compact && found && prev.Image == r.Image && prev.Created == r.Created && prev.Started == r.Started && prev.Mode == r.Mode && prev.Ports == r.Ports && prev.Crash == r.Crash && prev.Restarts == r.Restarts {
 						if frame.Edit == nil {
 							frame.Edit = make(map[string]dockerEdit)
 						}
@@ -148,7 +150,7 @@ func (s *dockerSender) sample(rows []dockerdiscovery.Container, now time.Time, f
 		}
 		// Include a clock reference only in reports carrying observed starts.
 		for _, row := range rows {
-			if row.Started != 0 {
+			if row.Started != 0 || row.Restarts != "" || row.Crash {
 				frame.Sampled = now.Unix()
 				if frame.Full == nil && len(frame.Remove)+len(frame.Upsert)+len(frame.Edit) == 0 {
 					frame.Full = &rows
@@ -185,7 +187,7 @@ func (s *dockerSender) sample(rows []dockerdiscovery.Container, now time.Time, f
 func (d *dockerSession) run(tasks *requestTaskSession, socket string) {
 	ctx, cancel := context.WithCancel(tasks.Context())
 	var signals *dockerdiscovery.Signals
-	if d.signals {
+	if d.signals || d.alerts {
 		signals = new(dockerdiscovery.Signals)
 	}
 	mode, dirty, done := make(chan bool, 2), make(chan struct{}, 1), make(chan struct{})
@@ -195,12 +197,23 @@ func (d *dockerSession) run(tasks *requestTaskSession, socket string) {
 	}()
 	defer func() { cancel(); <-done }()
 	d.loop(ctx, mode, dirty, func() []dockerdiscovery.Container {
-		rows, _ := dockerdiscovery.List(ctx, socket)
+		rows, err := dockerdiscovery.List(ctx, socket)
+		_, proxy := os.LookupEnv("NDM_DOCKER_PROXY")
+		d.engineDown = d.alerts && dockerdiscovery.EngineDown(err, proxy)
 		if !d.network {
 			stripNetwork(rows)
 		}
 		if signals != nil && rows != nil {
 			signals.Apply(rows)
+			for i := range rows {
+				if !d.alerts {
+					rows[i].Crash = false
+					rows[i].Restarts = ""
+				}
+				if !d.signals {
+					rows[i].Started = 0
+				}
+			}
 		}
 		return rows
 	}, tasks.Send)
@@ -211,7 +224,7 @@ func (d *dockerSession) run(tasks *requestTaskSession, socket string) {
 // become removals, and subscriptions are restored independently.
 func (d *dockerSession) loop(ctx context.Context, mode <-chan bool, dirty <-chan struct{}, read func() []dockerdiscovery.Container, send func(*pb.TaskResult) error) {
 	state := dockerSender{compact: d.compact}
-	var active, force bool
+	var active, force, down bool
 	select {
 	case active = <-mode:
 	case <-ctx.Done():
@@ -260,7 +273,14 @@ func (d *dockerSession) loop(ctx context.Context, mode <-chan bool, dirty <-chan
 			if ctx.Err() != nil {
 				return
 			}
+			if down != d.engineDown && rows == nil {
+				state.failed = false
+			}
 			result := state.sample(rows, last, force)
+			down = d.engineDown
+			if result != nil && !result.Successful && down {
+				result.Data = "engine"
+			}
 			if result != nil && send(result) != nil {
 				return
 			}

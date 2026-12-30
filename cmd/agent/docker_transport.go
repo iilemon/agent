@@ -45,8 +45,9 @@ func (o dockerOffer) bind(s *connectionSession, stream pb.NezhaService_RequestTa
 		s.startDaemon(func() { reportDocker(tasks, o.socket) })
 		return tasks
 	}
+	alerts := o.header.Get("nezha-docker-alerts")
 	network := o.header.Get("nezha-docker-network")
-	d := &dockerSession{network: len(network) == 1 && network[0] == "1", signals: signalsAccepted(o.header), compact: compactAccepted(o.header), resync: make(chan struct{}, 1)}
+	d := &dockerSession{alerts: len(alerts) == 1 && alerts[0] == "1", network: len(network) == 1 && network[0] == "1", signals: signalsAccepted(o.header), compact: compactAccepted(o.header), resync: make(chan struct{}, 1)}
 	tasks := s.bindRequestTask(&dockerStream{stream, d})
 	s.startDaemon(func() { d.run(tasks, o.socket) })
 	return tasks

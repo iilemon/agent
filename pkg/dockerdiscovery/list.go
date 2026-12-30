@@ -19,13 +19,16 @@ const maxBody = 4 << 20
 
 var errUnavailable = errors.New("container list unavailable")
 
+var ErrEngine = errors.New("engine socket unavailable")
 var errSocket = errors.New("collector socket unavailable")
 
 type Container struct {
-	Mode    string `json:"network_mode,omitempty"`
-	Ports   Ports  `json:"ports,omitempty"`
-	Created int64  `json:"created,omitempty"`
-	Started int64  `json:"started,omitempty"`
+	Crash    bool   `json:"crash,omitempty"`
+	Restarts string `json:"restarts,omitempty"`
+	Mode     string `json:"network_mode,omitempty"`
+	Ports    Ports  `json:"ports,omitempty"`
+	Created  int64  `json:"created,omitempty"`
+	Started  int64  `json:"started,omitempty"`
 
 	ID     string `json:"id"`
 	Name   string `json:"name"`
@@ -58,6 +61,15 @@ func localClient(socket string) *http.Client {
 		},
 	}
 }
+
+// A failed connection to the proxy itself never proves engine failure.
+func EngineDown(err error, proxy bool) bool {
+	if proxy {
+		return err == ErrEngine
+	}
+	return err == errSocket
+}
+
 func List(ctx context.Context, socket string) ([]Container, error) {
 	if !filepath.IsAbs(socket) {
 		return nil, errUnavailable
@@ -76,6 +88,9 @@ func List(ctx context.Context, socket string) ([]Container, error) {
 		return nil, errUnavailable
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == 503 && resp.Header.Get("X-Ndm-Engine") == "offline" {
+		return nil, ErrEngine
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, errUnavailable
 	}

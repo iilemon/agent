@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -120,6 +121,14 @@ func (p *proxy) events(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		event.Action, _, _ = strings.Cut(event.Action, ":")
+		if attrs := event.Actor.Attributes; attrs != nil {
+			code, err := strconv.ParseUint(attrs.Exit, 10, 8)
+			if event.Action != "die" || err != nil {
+				event.Actor.Attributes = nil
+			} else {
+				attrs.Exit = strconv.FormatUint(code, 10)
+			}
+		}
 		if !validID(event.Actor.ID) || event.TimeNano <= 0 {
 			event.Actor.ID = ""
 			event.TimeNano = 0
