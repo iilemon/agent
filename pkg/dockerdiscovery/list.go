@@ -1,0 +1,119 @@
+// Package dockerdiscovery reads container lists and event hints over a local socket.
+package dockerdiscovery
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const maxBody = 4 << 20
+
+var errUnavailable = errors.New("container list unavailable")
+
+var errSocket = errors.New("collector socket unavailable")
+
+type Container struct {
+	Created int64 `json:"created,omitempty"`
+	Started int64 `json:"started,omitempty"`
+
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Image  string `json:"image"`
+	State  string `json:"state"`
+	Health string `json:"health,omitempty"`
+}
+
+var (
+	idPattern    = regexp.MustCompile("^[a-f0-9]{64}$")
+	namePattern  = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,254}$")
+	imagePattern = regexp.MustCompile("^[a-zA-Z0-9_./:@+\\[\\]-]{1,512}$")
+	statePattern = regexp.MustCompile("^(created|restarting|running|removing|paused|exited|dead)$")
+)
+
+// Neither operation follows redirects or consults HTTP proxy variables.
+func localClient(socket string) *http.Client {
+	return &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport: &http.Transport{
+			DisableKeepAlives: true, DisableCompression: true, MaxResponseHeaderBytes: 32 << 10,
+			ResponseHeaderTimeout: 4 * time.Second,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+			},
+		},
+	}
+}
+func List(ctx context.Context, socket string) ([]Container, error) {
+	if !filepath.IsAbs(socket) {
+		return nil, errUnavailable
+	}
+	client := localClient(socket)
+	client.Timeout = 4 * time.Second
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://docker/containers/json?all=1", nil)
+	if err != nil {
+		return nil, errUnavailable
+	}
+	resp, err := client.Do(req)
+	if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED) {
+		return nil, errSocket
+	}
+	if err != nil {
+		return nil, errUnavailable
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, errUnavailable
+	}
+	return decode(resp.Body)
+}
+
+func decode(body io.Reader) ([]Container, error) {
+	data, err := io.ReadAll(io.LimitReader(body, maxBody+1))
+	if err != nil || len(data) > maxBody {
+		return nil, errUnavailable
+	}
+	var rows []struct {
+		Created                  int64
+		ID, Image, State, Status string
+
+		Names []string
+	}
+	if json.Unmarshal(data, &rows) != nil || rows == nil || len(rows) > 512 {
+		return nil, errUnavailable
+	}
+	containers := make([]Container, 0, len(rows))
+	ids, names := map[string]bool{}, map[string]bool{}
+	for _, row := range rows {
+		if len(row.Names) == 0 {
+			return nil, errUnavailable
+		}
+		name := strings.TrimPrefix(row.Names[0], "/")
+		if !idPattern.MatchString(row.ID) || !namePattern.MatchString(name) || !imagePattern.MatchString(row.Image) || !statePattern.MatchString(row.State) || ids[row.ID] || names[name] {
+			return nil, errUnavailable
+		}
+		ids[row.ID], names[name] = true, true
+		c := Container{ID: row.ID, Name: name, Image: row.Image, State: row.State}
+		if row.Created > 0 && row.Created <= 253402300799 {
+			c.Created = row.Created
+		}
+		switch {
+		case strings.HasSuffix(row.Status, "(healthy)"):
+			c.Health = "healthy"
+		case strings.HasSuffix(row.Status, "(unhealthy)"):
+			c.Health = "unhealthy"
+		case strings.HasSuffix(row.Status, "(health: starting)"):
+			c.Health = "starting"
+		}
+		containers = append(containers, c)
+	}
+	return containers, nil
+}

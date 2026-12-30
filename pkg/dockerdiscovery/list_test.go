@@ -1,0 +1,69 @@
+package dockerdiscovery
+
+import (
+	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+const row = `{"Id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","Names":["/api"],"Image":"repo/api:v1","State":"running","Status":"Up 3 seconds (healthy)","Labels":{"key":"PRIVATE"},"Command":"PRIVATE","Mounts":[{"Source":"PRIVATE"}],"Ports":[{"PublicPort":12345}]}`
+
+func TestDockerList(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "mock.sock")
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.RequestURI != "/containers/json?all=1" {
+			t.Error("unexpected request")
+		}
+		_, _ = w.Write([]byte("[" + row + "]"))
+	})}
+	go server.Serve(ln)
+	defer server.Close()
+	rows, err := List(t.Context(), socket)
+	data, _ := json.Marshal(rows)
+	if err != nil || len(rows) != 1 || rows[0].Name != "api" || rows[0].Health != "healthy" || strings.Contains(string(data), "PRIVATE") || strings.Contains(string(data), "12345") {
+		t.Fatalf("unexpected list %s %v", data, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := List(ctx, socket); err == nil {
+		t.Fatal("ignored cancellation")
+	}
+}
+
+func TestDockerRejectUnsafeResponses(t *testing.T) {
+	for _, raw := range []string{"null", "{}", "[{}]", "[" + row + "," + row + "]", "[" + row + "] true", "[" + strings.Replace(row, "/api", "/a/b", 1) + "]", "[]" + strings.Repeat(" ", maxBody)} {
+		if _, err := decode(strings.NewReader(raw)); err == nil {
+			t.Fatal("accepted invalid response")
+		}
+	}
+	if rows, err := decode(strings.NewReader("[]")); err != nil || rows == nil || len(rows) != 0 {
+		t.Fatal("expected empty list")
+	}
+}
+
+func TestDockerRedirect(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "mock.sock")
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/containers/json" {
+			t.Error("followed redirect")
+		}
+		http.Redirect(w, r, "/images/json", 302)
+	})}
+	go server.Serve(ln)
+	defer server.Close()
+	if _, err := List(t.Context(), socket); err == nil {
+		t.Fatal("accepted redirect")
+	}
+}

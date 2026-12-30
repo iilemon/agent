@@ -1,0 +1,30 @@
+package dockerdiscovery
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
+
+func TestDockerSignals(t *testing.T) {
+	var s Signals
+	id := strings.Repeat("a", 64)
+	rows := []Container{{ID: id, State: "exited"}}
+	send := func(action string, n int) {
+		s.observe([]byte(fmt.Sprintf(`{"Type":"container","Actor":{"ID":"%s"},"Action":"%s","timeNano":%d}`, id, action, n)))
+		s.Apply(rows)
+	}
+	send("start", 1000000000)
+	if rows[0].Started != 0 {
+		t.Fatal("stopped container")
+	}
+	rows[0].State = "running"
+	send("start", 2000000000)
+	if rows[0].Started != 2 {
+		t.Fatal("missing event")
+	}
+	s.disconnected()
+	if len(s.byID) != 0 {
+		t.Fatal("stale start after disconnect")
+	}
+}

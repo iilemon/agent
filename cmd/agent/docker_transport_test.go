@@ -1,0 +1,57 @@
+package main
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nezhahq/agent/model"
+	pb "github.com/nezhahq/agent/proto"
+	"google.golang.org/grpc/metadata"
+)
+
+type dockerStreamStub struct {
+	pb.NezhaService_RequestTaskClient
+	queue []*pb.Task
+	sent  string
+}
+
+func (f *dockerStreamStub) Recv() (*pb.Task, error) {
+	v := f.queue[0]
+	f.queue = f.queue[1:]
+	return v, nil
+}
+func (f *dockerStreamStub) Send(r *pb.TaskResult) error { f.sent = r.Data; return nil }
+
+func TestDockerStreamPassThrough(t *testing.T) {
+	f := &dockerStreamStub{queue: []*pb.Task{{Type: dockerReportV2}, {Type: dockerReportV2}, {Type: model.TaskTypeCommand}, {Type: dockerReportV2, Id: 45}, {Type: 999}}}
+	d := &dockerSession{resync: make(chan struct{}, 1)}
+	s := dockerStream{f, d}
+	for _, typ := range []uint64{model.TaskTypeCommand, dockerReportV2, 999} {
+		if got, err := s.Recv(); err != nil || got.Type != typ {
+			t.Fatal(got, err)
+		}
+	}
+	if len(d.resync) != 1 {
+		t.Fatal("resync must coalesce")
+	}
+	d.pulse.Store(&dockerPulse{seq: 7, checked: time.Now()})
+	for _, v := range []struct {
+		typ      uint64
+		in, want string
+	}{{model.TaskTypeKeepalive, "native", "native"}, {model.TaskTypeCommand, "", ""}, {model.TaskTypeKeepalive, "", "7:"}} {
+		if err := s.Send(&pb.TaskResult{Type: v.typ, Data: v.in}); err != nil || !strings.HasPrefix(f.sent, v.want) || v.want == "" && f.sent != "" {
+			t.Fatal(f.sent, err)
+		}
+	}
+}
+func TestDockerStreamFallback(t *testing.T) {
+	for _, header := range []metadata.MD{nil, metadata.Pairs(dockerCapability, "1", dockerCapability, "1"), metadata.Pairs(dockerCapability, "3")} {
+		o := dockerOffer{socket: "/test", header: header}
+		f := new(dockerStreamStub)
+		ctx := t.Context()
+		if o.context(ctx) != ctx || o.bind(new(connectionSession), f).stream != f {
+			t.Fatal("unknown peer wrapped")
+		}
+	}
+}
