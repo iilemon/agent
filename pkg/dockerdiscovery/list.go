@@ -22,8 +22,10 @@ var errUnavailable = errors.New("container list unavailable")
 var errSocket = errors.New("collector socket unavailable")
 
 type Container struct {
-	Created int64 `json:"created,omitempty"`
-	Started int64 `json:"started,omitempty"`
+	Mode    string `json:"network_mode,omitempty"`
+	Ports   Ports  `json:"ports,omitempty"`
+	Created int64  `json:"created,omitempty"`
+	Started int64  `json:"started,omitempty"`
 
 	ID     string `json:"id"`
 	Name   string `json:"name"`
@@ -89,7 +91,9 @@ func decode(body io.Reader) ([]Container, error) {
 		Created                  int64
 		ID, Image, State, Status string
 
-		Names []string
+		Names      []string
+		Ports      json.RawMessage
+		HostConfig struct{ NetworkMode string }
 	}
 	if json.Unmarshal(data, &rows) != nil || rows == nil || len(rows) > 512 {
 		return nil, errUnavailable
@@ -105,7 +109,7 @@ func decode(body io.Reader) ([]Container, error) {
 			return nil, errUnavailable
 		}
 		ids[row.ID], names[name] = true, true
-		c := Container{ID: row.ID, Name: name, Image: row.Image, State: row.State}
+		c := Container{Mode: mode(row.HostConfig.NetworkMode), Ports: bindings(row.Ports), ID: row.ID, Name: name, Image: row.Image, State: row.State}
 		if row.Created > 0 && row.Created <= 253402300799 {
 			c.Created = row.Created
 		}

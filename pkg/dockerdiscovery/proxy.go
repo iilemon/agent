@@ -47,6 +47,10 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 type summary struct {
+	Ports      Ports `json:",omitempty"`
+	HostConfig struct {
+		NetworkMode string `json:",omitempty"`
+	}
 	Created      int64 `json:",omitempty"`
 	ID           string
 	Names        [1]string
@@ -68,6 +72,8 @@ func (p *proxy) containers(w http.ResponseWriter, r *http.Request) {
 	out := make([]summary, len(rows))
 	for i, row := range rows {
 		v := summary{Created: row.Created, ID: row.ID, Names: [1]string{"/" + row.Name}, Image: row.Image, State: row.State}
+		v.Ports = row.Ports
+		v.HostConfig.NetworkMode = row.Mode
 		switch row.Health {
 		case "healthy", "unhealthy":
 			v.Status = "(" + row.Health + ")"

@@ -29,6 +29,7 @@ func signalsAccepted(md metadata.MD) bool {
 }
 
 type dockerSession struct {
+	network bool
 	signals bool
 
 	compact bool
@@ -101,6 +102,16 @@ func (s *dockerSender) sample(rows []dockerdiscovery.Container, now time.Time, f
 	var data []byte
 	frame := dockerFrame{}
 	if rows != nil {
+		// Cap network metadata before comparing, so a stable overflow does not
+		// generate a stream of identical replacement frames.
+		budget := 256 << 10
+		for i, r := range rows {
+			if len(r.Ports) > budget && len(r.Ports) > 2 {
+				rows[i].Ports = `"limit"`
+			} else {
+				budget -= len(r.Ports)
+			}
+		}
 		if s.last == nil || force || now.Sub(s.fullAt) >= time.Hour {
 			frame.Full = &rows
 			if s.compact {
@@ -114,7 +125,7 @@ func (s *dockerSender) sample(rows []dockerdiscovery.Container, now time.Time, f
 			for _, r := range rows {
 				prev, found := byID[r.ID]
 				if prev != r {
-					if s.compact && found && prev.Image == r.Image && prev.Created == r.Created && prev.Started == r.Started {
+					if s.compact && found && prev.Image == r.Image && prev.Created == r.Created && prev.Started == r.Started && prev.Mode == r.Mode && prev.Ports == r.Ports {
 						if frame.Edit == nil {
 							frame.Edit = make(map[string]dockerEdit)
 						}
@@ -148,6 +159,9 @@ func (s *dockerSender) sample(rows []dockerdiscovery.Container, now time.Time, f
 		data, _ = json.Marshal(frame)
 		if len(data) > 512<<10 {
 			frame = dockerFrame{Full: &rows, Sampled: frame.Sampled}
+			if s.compact {
+				frame.Full = packImages(rows)
+			}
 			data, _ = json.Marshal(frame)
 		}
 	}
@@ -182,6 +196,9 @@ func (d *dockerSession) run(tasks *requestTaskSession, socket string) {
 	defer func() { cancel(); <-done }()
 	d.loop(ctx, mode, dirty, func() []dockerdiscovery.Container {
 		rows, _ := dockerdiscovery.List(ctx, socket)
+		if !d.network {
+			stripNetwork(rows)
+		}
 		if signals != nil && rows != nil {
 			signals.Apply(rows)
 		}

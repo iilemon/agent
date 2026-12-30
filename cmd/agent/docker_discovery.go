@@ -57,6 +57,7 @@ func reportDocker(tasks *requestTaskSession, socket string) {
 	for ctx.Err() == nil {
 		result := &pb.TaskResult{Type: dockerReportV1}
 		if rows, err := dockerdiscovery.List(ctx, socket); err == nil {
+			stripNetwork(rows)
 			if data, err := json.Marshal(rows); err == nil && len(data) <= 512<<10 {
 				result.Data = string(data)
 				result.Successful = true
@@ -70,5 +71,12 @@ func reportDocker(tasks *requestTaskSession, socket string) {
 			return
 		case <-ticker.C:
 		}
+	}
+}
+
+func stripNetwork(rows []dockerdiscovery.Container) {
+	for i := range rows {
+		rows[i].Mode = ""
+		rows[i].Ports = ""
 	}
 }
