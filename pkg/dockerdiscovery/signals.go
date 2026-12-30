@@ -140,6 +140,12 @@ func (s *Signals) subscribed() {
 	s.connected = true
 }
 
+// A failed inventory is not evidence that the old source is still trusted.
+func (s *Signals) Invalidate() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.byID, s.starts = nil, nil
+}
 func (s *Signals) disconnected() {
 	s.mu.Lock()
 	defer s.mu.Unlock()

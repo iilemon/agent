@@ -82,6 +82,10 @@ func (s *Signals) Backfill(ctx context.Context, socket string, proxy bool, rows 
 		return 0
 	}
 	now := time.Now()
+	if now.Before(s.blocked) {
+		s.mu.Unlock()
+		return s.blocked.Sub(now)
+	}
 	running := make(map[string]bool, len(rows))
 	for _, r := range rows {
 		if r.State == "running" {
@@ -118,9 +122,6 @@ func (s *Signals) Backfill(ctx context.Context, socket string, proxy bool, rows 
 		}
 		e.started = 0
 		due := e.next
-		if due.Before(s.blocked) {
-			due = s.blocked
-		}
 		if !due.After(now) {
 			if requests >= startBatch || budget.Err() != nil {
 				return time.Second
@@ -142,7 +143,8 @@ func (s *Signals) Backfill(ctx context.Context, socket string, proxy bool, rows 
 			if status == http.StatusForbidden || status == http.StatusUnauthorized {
 				// Old proxy or denied endpoint. Avoid probing every ID.
 				s.blocked = now.Add(5 * time.Minute)
-				due = s.blocked
+				s.starts = nil
+				return time.Until(s.blocked)
 			}
 		}
 		if next.IsZero() || due.Before(next) {
@@ -160,7 +162,7 @@ func (s *Signals) Backfill(ctx context.Context, socket string, proxy bool, rows 
 func (s *Signals) VisitStarts(rows []Container, apply func(int, int64)) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.connected {
+	if !s.connected || time.Now().Before(s.blocked) {
 		return false
 	}
 	for i, r := range rows {

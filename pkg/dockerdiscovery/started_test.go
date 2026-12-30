@@ -215,13 +215,19 @@ func TestDockerStartLimits(t *testing.T) {
 			t.Fatal(i, requests.Load(), delay)
 		}
 	}
-	s.disconnected()
-	s.subscribed()
+	delete(s.starts, rows[0].ID)
 	code.Store(403)
 	for range 2 {
 		if d := s.Backfill(t.Context(), socket, true, rows); d < 4*time.Minute || requests.Load() != 66 {
 			t.Fatal(requests.Load(), d)
 		}
+	}
+	if len(s.starts) != 0 {
+		t.Fatal("retained denied timestamps")
+	}
+	s.Invalidate()
+	if s.starts != nil {
+		t.Fatal("invalidation")
 	}
 	s = Signals{}
 	s.subscribed()

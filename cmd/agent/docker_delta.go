@@ -110,8 +110,8 @@ func packImages(rows []dockerdiscovery.Container) *[]dockerdiscovery.Container {
 	}
 	return &out
 }
-func (s *dockerSender) change(frame *dockerFrame, prev, r dockerdiscovery.Container, found bool) {
-	if found && s.compact {
+func (s *dockerSender) change(frame *dockerFrame, prev, r dockerdiscovery.Container) {
+	if s.compact {
 		edit := dockerEdit{Name: r.Name, State: r.State, Health: r.Health}
 		prev.Name, prev.State, prev.Health = r.Name, r.State, r.Health
 		if s.timeEdit && prev.Started != r.Started {
@@ -149,14 +149,15 @@ func (s *dockerSender) sample(rows []dockerdiscovery.Container, now time.Time, f
 				frame.Full = packImages(rows)
 			}
 		} else {
-			byID := make(map[string]dockerdiscovery.Container, len(s.last))
-			for _, r := range s.last {
-				byID[r.ID] = r
+			byID := make(map[string]int, len(s.last))
+			for i, r := range s.last {
+				byID[r.ID] = i
 			}
 			for _, r := range rows {
-				prev, found := byID[r.ID]
-				if prev != r {
-					s.change(&frame, prev, r, found)
+				if i, found := byID[r.ID]; !found {
+					frame.Upsert = append(frame.Upsert, r)
+				} else if prev := s.last[i]; prev != r {
+					s.change(&frame, prev, r)
 				}
 				delete(byID, r.ID)
 			}
@@ -229,7 +230,7 @@ func (d *dockerSession) run(tasks *requestTaskSession, w *dockerWatch) {
 			ok := signals.VisitStarts(s.last, func(i int, stamp int64) {
 				prev := s.last[i]
 				s.last[i].Started = stamp
-				s.change(&f, prev, s.last[i], true)
+				s.change(&f, prev, s.last[i])
 			})
 			return f, ok
 		}
@@ -239,6 +240,9 @@ func (d *dockerSession) run(tasks *requestTaskSession, w *dockerWatch) {
 		d.engineDown = d.alerts && dockerdiscovery.EngineDown(err, proxy)
 		if !d.network {
 			stripNetwork(rows)
+		}
+		if signals != nil && err != nil && ctx.Err() == nil {
+			signals.Invalidate()
 		}
 		if signals != nil && rows != nil {
 			if d.signals {
