@@ -120,6 +120,38 @@ func TestDockerStartCache(t *testing.T) {
 	}
 }
 
+func TestDockerStartEventPrecision(t *testing.T) {
+	id := strings.Repeat("a", 64)
+	var s Signals
+	s.subscribed()
+	rows := []Container{{ID: id, State: "running", Created: 100}}
+	var calls atomic.Int32
+	socket := startSocket(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			fmt.Fprint(w, startDoc(id, 199))
+		} else {
+			w.WriteHeader(403)
+		}
+	}))
+	event := func(stamp int64) {
+		s.observeAt([]byte(fmt.Sprintf(`{"Type":"container","Action":"start","Actor":{"ID":%q},"timeNano":%d}`, id, stamp*1e9)), time.Unix(stamp, 0))
+	}
+	event(200)
+	for range 2 {
+		s.Backfill(t.Context(), socket, false, rows)
+		s.Apply(rows)
+		if rows[0].Started != 199 || calls.Load() != 1 {
+			t.Fatal(rows, calls.Load())
+		}
+	}
+	event(300)
+	s.Backfill(t.Context(), socket, false, rows)
+	s.Apply(rows)
+	if rows[0].Started != 300 || calls.Load() != 2 || rows[0].Restarts != "" {
+		t.Fatal(rows, calls.Load())
+	}
+}
+
 func TestDockerStartRace(t *testing.T) {
 	id := strings.Repeat("a", 64)
 	for _, action := range []string{"start", "stop", "disconnect", "invalid"} {

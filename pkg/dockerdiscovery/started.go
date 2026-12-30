@@ -105,7 +105,7 @@ func (s *Signals) Backfill(ctx context.Context, socket string, proxy bool, rows 
 		if !s.connected {
 			return 0
 		}
-		if v := s.byID[r.ID]; r.State != "running" || (v.started > 0 && v.started >= r.Created && v.started <= now.Unix()) {
+		if r.State != "running" {
 			continue
 		}
 		e := s.starts[r.ID]

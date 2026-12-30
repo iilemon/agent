@@ -137,14 +137,16 @@ func (s *Signals) Apply(rows []Container) {
 		rows[i].Started = 0
 		rows[i].Crash = v.crash && (r.State == "exited" || r.State == "dead")
 		rows[i].Restarts = v.restarts
-		if e := s.starts[r.ID]; r.State == "running" && e != nil && e.started >= r.Created {
-			rows[i].Started = e.started
-		}
 		if r.State == "running" && v.started > 0 && v.started >= r.Created && v.started <= time.Now().Unix() {
 			rows[i].Started = v.started
 		} else if v.started != 0 {
 			v.started = 0
 			s.byID[r.ID] = v
+		}
+		// Docker emits start after the process actually started. Prefer its
+		// verified timestamp; the event remains useful on older proxies.
+		if e := s.starts[r.ID]; r.State == "running" && e != nil && e.started > 0 && e.started >= r.Created {
+			rows[i].Started = e.started
 		}
 	}
 	for id := range s.byID {
