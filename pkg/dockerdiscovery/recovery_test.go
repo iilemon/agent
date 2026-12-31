@@ -24,10 +24,10 @@ func (s scriptedEngine) RoundTrip(r *http.Request) (*http.Response, error) {
 
 func TestControlHealthWindow(t *testing.T) {
 	for _, tc := range []struct {
-		mode, want string
-		stops      int
+		mode, want    string
+		starts, stops int
 	}{
-		{"late", "done", 0}, {"starting", "uncertain", 0}, {"unhealthy", "reverted", 1}, {"disconnected", "uncertain", 0}, {"slow-stop", "done", 1},
+		{"late", "done", 1, 0}, {"starting", "uncertain", 1, 0}, {"unhealthy", "reverted", 1, 1}, {"disconnected", "uncertain", 1, 0}, {"slow-stop", "done", 0, 1},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -71,7 +71,7 @@ func TestControlHealthWindow(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 36*time.Second)
 				defer cancel()
 				result := x.apply(engine{&http.Client{Transport: h}, ctx, func() bool { return true }})
-				if result != tc.want || stops != tc.stops || (starts == 1) != (tc.mode != "slow-stop") || ctx.Err() != nil {
+				if result != tc.want || stops != tc.stops || starts != tc.starts || ctx.Err() != nil {
 					t.Fatal(result, stops, starts, time.Since(start))
 				}
 			})
