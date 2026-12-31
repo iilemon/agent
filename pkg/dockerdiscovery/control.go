@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -74,10 +75,13 @@ type hostSettings struct {
 	NetworkMode, PidMode, IpcMode, UTSMode, UsernsMode, Runtime string
 	PortBindings                                                map[string][]binding
 	RestartPolicy                                               policy
-
-	Binds, CapAdd, VolumesFrom, Links, SecurityOpt []string
-	Devices, DeviceRequests, Mounts                []json.RawMessage
-	Tmpfs                                          map[string]string
+	Binds, CapAdd, VolumesFrom, Links, SecurityOpt              []string
+	Devices, DeviceRequests                                     []json.RawMessage
+	Mounts                                                      []struct{ Source, Target, Type string }
+}
+type mount struct {
+	Type, Source, Destination, Name string
+	RW                              bool
 }
 type inspection struct {
 	ID, Name, Image, Created string
@@ -86,12 +90,11 @@ type inspection struct {
 		Health                        *struct{ Status string }
 	}
 	Config struct {
-		Image, StopSignal string
-		Labels            map[string]string
-		Volumes           map[string]json.RawMessage
+		Image  string
+		Labels map[string]string
 	}
 	HostConfig      hostSettings
-	Mounts          []json.RawMessage
+	Mounts          []mount
 	NetworkSettings struct {
 		Networks map[string]struct {
 			IPAMConfig json.RawMessage
@@ -108,7 +111,7 @@ type change struct {
 	compose       bool
 	reason        string
 	projectOperation
-	key string
+	pins map[string][]binding
 }
 
 type engine struct {
@@ -189,11 +192,9 @@ func (c *Controller) Handle(ctx context.Context, socket, raw string, allowed fun
 	// Persist only a digest of the exact operation, never the user's source.
 	payload, _ := json.Marshal(in.DockerOperation)
 	operation := sha256.Sum256(payload)
-	if token != "" {
-		if plan == nil || plan.operation != operation || plan.token != token || !now.Before(plan.until) {
-			reply.Code = "conflict"
-			return done()
-		}
+	if token != "" && (plan == nil || plan.operation != operation || plan.token != token || !now.Before(plan.until)) {
+		reply.Code = "conflict"
+		return done()
 	}
 	client := localClient(socket)
 	client.Timeout = 7 * time.Second
@@ -224,7 +225,7 @@ func (c *Controller) Handle(ctx context.Context, socket, raw string, allowed fun
 		reply.Code, reply.YAML, reply.Revision, reply.Compose = "source", string(x.beforeYAML), x.revision, true
 		return done()
 	}
-	spec, _ := json.Marshal([]any{x.info.ID, x.info.Created, x.info.Image, x.info.Name, x.info.State, x.raw["Config"], x.raw["HostConfig"], x.raw["Mounts"], x.info.NetworkSettings, x.resolved})
+	spec, _ := json.Marshal([]any{x.info.ID, x.info.Created, x.info.Image, x.info.Name, x.info.State, x.raw["Config"], x.raw["HostConfig"], x.raw["Mounts"], x.info.NetworkSettings, x.resolved, x.replicas})
 	fingerprint := sha256.Sum256(spec)
 	if token == "" {
 		var b [16]byte
@@ -270,30 +271,18 @@ func (x *change) prepare(e engine) bool {
 		return false
 	}
 	h := r.HostConfig
-	if r.Config.StopSignal != "" && r.Config.StopSignal != "SIGTERM" && r.Config.StopSignal != "15" {
-		return false
-	}
-	if h.AutoRemove || h.Privileged || h.PidMode != "" || h.UTSMode != "" || h.IpcMode == "host" || strings.HasPrefix(h.IpcMode, "container:") || h.NetworkMode == "host" || strings.HasPrefix(h.NetworkMode, "container:") || (!x.compose && len(h.Binds) != 0) || len(h.CapAdd)+len(h.Devices)+len(h.DeviceRequests)+len(h.VolumesFrom)+len(h.Links) > 0 {
-		return false
-	}
-	for _, m := range r.Mounts {
-		var v struct{ Type string }
-		if json.Unmarshal(m, &v) != nil || v.Type != "volume" && (!x.compose || v.Type != "bind" && v.Type != "tmpfs") {
-			return false
-		}
-	}
 	running := x.before == "running"
 	// Lifecycle actions always use the exact Engine ID, even without a CLI.
 	switch x.Action {
 	case "start":
 		x.after = "running"
 		return !running
-	case "stop":
+	case "stop", "restart":
 		x.after = "exited"
-		return running
-	case "restart":
-		x.after = "running"
-		return running
+		if x.Action == "restart" {
+			x.after = "running"
+		}
+		return running && !h.AutoRemove
 	case "delete":
 		x.after = "removed"
 		return !running
@@ -314,23 +303,13 @@ func (x *change) prepare(e engine) bool {
 		}
 	case "port":
 		n, err := strconv.ParseInt(x.Value, 10, 64)
-		if err != nil || strconv.FormatInt(n, 10) != x.Value {
+		if err != nil || strconv.FormatInt(n, 10) != x.Value || n < 1024 || n > 65535 || x.Old < 1 || x.Old > 65535 || !running {
 			return false
-		}
-		if !running || !h.ReadonlyRootfs || len(h.SecurityOpt) > 0 || h.Runtime != "" && h.Runtime != "runc" || !strings.HasPrefix(r.Image, "sha256:") || !validID(strings.TrimPrefix(r.Image, "sha256:")) || len(r.Mounts)+len(h.Mounts)+len(h.Tmpfs)+len(r.Config.Volumes) > 0 || h.PublishAllPorts || len(h.PortBindings) != 1 || n < 1024 || n > 65535 || x.Old < 1 || x.Old > 65535 || len(r.NetworkSettings.Networks) != 1 || h.NetworkMode != "bridge" && h.NetworkMode != "default" {
-			return false
-		}
-		for name, net := range r.NetworkSettings.Networks {
-			if name != "bridge" || len(net.Aliases)+len(net.Links) > 0 || len(net.IPAMConfig) > 0 && string(net.IPAMConfig) != "null" {
-				return false
-			}
 		}
 		x.before = strconv.Itoa(x.Old)
-		for k, v := range h.PortBindings {
-			if len(v) != 1 || v[0].HostPort != x.before || v[0].HostIp != "127.0.0.1" && v[0].HostIp != "::1" || !strings.HasSuffix(k, "/tcp") && !strings.HasSuffix(k, "/udp") {
-				return false
-			}
-			x.key = k
+		x.pins = r.remap(x.before, x.Value)
+		if x.pins == nil {
+			return false
 		}
 		var rows []struct{ Ports []struct{ PublicPort int64 } }
 		if !e.call("GET", "/containers/json?all=1", nil, &rows) || rows == nil {
@@ -349,6 +328,60 @@ func (x *change) prepare(e engine) bool {
 	x.after = x.Value
 	return x.before != x.after
 }
+
+// Recreating a standalone container needs more information than lifecycle
+// actions. Replay the original HostConfig only for reproducible bindings.
+func (r inspection) remap(old, next string) map[string][]binding {
+	h := r.HostConfig
+	if h.AutoRemove || h.Privileged || h.PublishAllPorts || h.PidMode != "" || h.UTSMode != "" || h.IpcMode == "host" || strings.HasPrefix(h.IpcMode, "container:") ||
+		len(h.CapAdd)+len(h.Devices)+len(h.DeviceRequests)+len(h.VolumesFrom)+len(h.Links)+len(h.SecurityOpt) > 0 ||
+		h.Runtime != "" && h.Runtime != "runc" || !strings.HasPrefix(r.Image, "sha256:") || !validID(r.Image[7:]) {
+		return nil
+	}
+	net, ok := r.NetworkSettings.Networks["bridge"]
+	if !ok || len(r.NetworkSettings.Networks) != 1 || h.NetworkMode != "bridge" && h.NetworkMode != "default" ||
+		len(net.Aliases)+len(net.Links) > 0 || len(net.IPAMConfig) > 0 && string(net.IPAMConfig) != "null" {
+		return nil
+	}
+	// Implicit (anonymous) volumes would acquire a new identity on create.
+	for _, m := range r.Mounts {
+		if m.Type == "bind" {
+			continue
+		}
+		pair := m.Name + ":" + m.Destination
+		named := slices.ContainsFunc(h.Binds, func(v string) bool { return v == pair || strings.HasPrefix(v, pair+":") })
+		for _, spec := range h.Mounts {
+			named = named || spec.Type == "volume" && spec.Target == m.Destination && spec.Source == m.Name
+		}
+		if m.Type != "volume" || m.Name == "" || !named {
+			return nil
+		}
+	}
+	// One host port can represent both IPv4 and IPv6 on the same target.
+	// The wire selector cannot distinguish different targets with that number.
+	pins := make(map[string][]binding, len(h.PortBindings))
+	target := ""
+	for key, values := range h.PortBindings {
+		pins[key] = slices.Clone(values)
+		for i, b := range values {
+			if b.HostPort == "" || b.HostPort == "0" || b.HostPort == next {
+				return nil
+			}
+			if b.HostPort == old {
+				if target != "" && target != key || !strings.HasSuffix(key, "/tcp") && !strings.HasSuffix(key, "/udp") {
+					return nil
+				}
+				target = key
+				pins[key][i].HostPort = next
+			}
+		}
+	}
+	if target == "" {
+		return nil
+	}
+	return pins
+}
+
 func (e engine) action(id, action string) bool {
 	return validID(id) && e.call("POST", "/containers/"+id+"/"+action, nil, nil)
 }
@@ -382,7 +415,9 @@ func (e engine) verify(id, name string, live bool, want *policy) verification {
 			if r.State.Status == "exited" {
 				return verified
 			}
-			return pending
+			if want != nil || r.State.Status != "running" {
+				return pending
+			}
 		case healthy(r):
 			if stable {
 				return verified
@@ -412,24 +447,7 @@ func (e engine) stop(id, name string) bool {
 	ctx, cancel := context.WithTimeout(e.ctx, 5*time.Second)
 	defer cancel()
 	e.ctx = ctx
-	for ctx.Err() == nil {
-		r, _, ok := e.inspect(id)
-		if !ok || r.Name != "/"+name {
-			return false
-		}
-		if r.State.Status == "exited" {
-			return true
-		}
-		if r.State.Status != "running" {
-			return false
-		}
-		select {
-		case <-ctx.Done():
-			return false
-		case <-time.After(250 * time.Millisecond):
-		}
-	}
-	return false
+	return e.verify(id, name, false, nil) == verified
 }
 
 func (e engine) remove(id, name string) bool {
@@ -468,14 +486,17 @@ func (x *change) apply(e engine) string {
 			return "done"
 		}
 		return "uncertain"
-	case "stop", "restart", "start":
-		if running && !e.stop(id, x.Name) {
-			return "uncertain"
-		}
-		if x.Action == "stop" {
+	case "stop":
+		if e.stop(id, x.Name) {
 			return "done"
 		}
-		if !e.action(id, "start") {
+		return "uncertain"
+	case "restart", "start":
+		action := x.Action
+		if running {
+			action = "restart?t=-1"
+		}
+		if !e.action(id, action) {
 			return "uncertain"
 		}
 		switch e.verify(id, x.Name, true, nil) {
@@ -505,7 +526,7 @@ func (x *change) update(e, recovery engine, running bool) string {
 			return "uncertain"
 		}
 	}
-	// An concurrent policy edit or a lost reply is not permission to
+	// A concurrent policy edit or a lost reply is not permission to
 	// unconditionally overwrite the current value with our preview.
 	r, _, ok := recovery.inspect(x.ID)
 	if !ok || r.Name != "/"+x.Name || r.State.Status != x.info.State.Status {
@@ -531,15 +552,14 @@ func (x *change) replace(e, recovery engine) string {
 	if json.Unmarshal(x.raw["Config"], &config) != nil || json.Unmarshal(x.raw["HostConfig"], &host) != nil || config == nil || host == nil {
 		return "refused"
 	}
-	// Preserve the original binding for rollback verification.
-	bindingCopy := x.info.HostConfig.PortBindings[x.key][0]
-	bindingCopy.HostPort = x.after
-	pins := map[string][]binding{x.key: {bindingCopy}}
+	pins := x.pins
 	host["PortBindings"], _ = json.Marshal(pins)
 	config["Image"], _ = json.Marshal(x.info.Image)
 	config["HostConfig"], _ = json.Marshal(host)
 	matches := func(r inspection, name string, want map[string][]binding) bool {
-		return r.Name == "/"+name && r.Image == x.info.Image && reflect.DeepEqual(r.HostConfig.PortBindings, want) && r.HostConfig.ReadonlyRootfs && r.HostConfig.NetworkMode == x.info.HostConfig.NetworkMode
+		return r.Name == "/"+name && r.Image == x.info.Image && reflect.DeepEqual(r.HostConfig.PortBindings, want) &&
+			r.HostConfig.ReadonlyRootfs == x.info.HostConfig.ReadonlyRootfs && r.HostConfig.NetworkMode == x.info.HostConfig.NetworkMode &&
+			len(r.Mounts) == len(x.info.Mounts) && !slices.ContainsFunc(x.info.Mounts, func(m mount) bool { return !slices.Contains(r.Mounts, m) })
 	}
 	if !e.stop(x.ID, x.Name) {
 		return "uncertain"

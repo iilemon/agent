@@ -59,3 +59,22 @@ func TestControlAdmission(t *testing.T) {
 		t.Fatal("replay")
 	}
 }
+
+func TestControlRemap(t *testing.T) {
+	var r inspection
+	r.Image = "sha256:" + strings.Repeat("f", 64)
+	json.Unmarshal([]byte(`{"Networks":{"bridge":{}}}`), &r.NetworkSettings)
+	h := &r.HostConfig
+	h.NetworkMode = "bridge"
+	h.PortBindings = map[string][]binding{"80/tcp": {{"0.0.0.0", "8080"}, {"::", "8080"}}, "443/tcp": {{"", "8443"}}}
+	h.Binds = []string{"data:/data:rw", "/host:/app"}
+	r.Mounts = []mount{{Type: "volume", Name: "data", Destination: "/data"}, {Type: "bind", Destination: "/app"}}
+	next := r.remap("8080", "9080")
+	if len(next) != 2 || next["80/tcp"][1] != (binding{"::", "9080"}) || next["443/tcp"][0].HostPort != "8443" || h.PortBindings["80/tcp"][0].HostPort != "8080" {
+		t.Fatal("remap lost a binding or changed rollback state")
+	}
+	h.PortBindings["443/tcp"][0].HostPort = "8080"
+	if r.remap("8080", "9080") != nil {
+		t.Fatal("ambiguous host port")
+	}
+}

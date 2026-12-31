@@ -35,7 +35,7 @@ func TestControlHealthWindow(t *testing.T) {
 				x := change{DockerOperation: DockerOperation{Action: "start", ID: id, Name: "web"}}
 				x.info.State.Status = "exited"
 				if tc.mode == "slow-stop" {
-					x.Action = "restart"
+					x.Action = "stop"
 					x.info.State.Status = "running"
 				}
 				start := time.Now()
@@ -57,7 +57,7 @@ func TestControlHealthWindow(t *testing.T) {
 						return 0, nil
 					}
 					state, health := "running", "starting"
-					if tc.mode == "late" && time.Since(start) >= 6*time.Second || tc.mode == "slow-stop" {
+					if tc.mode == "late" && time.Since(start) >= 6*time.Second {
 						health = "healthy"
 					}
 					if tc.mode == "unhealthy" {
@@ -71,7 +71,7 @@ func TestControlHealthWindow(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 36*time.Second)
 				defer cancel()
 				result := x.apply(engine{&http.Client{Transport: h}, ctx, func() bool { return true }})
-				if result != tc.want || stops != tc.stops || starts != 1 || ctx.Err() != nil {
+				if result != tc.want || stops != tc.stops || (starts == 1) != (tc.mode != "slow-stop") || ctx.Err() != nil {
 					t.Fatal(result, stops, starts, time.Since(start))
 				}
 			})
@@ -81,25 +81,21 @@ func TestControlHealthWindow(t *testing.T) {
 
 func TestControlLostUpdateDoesNotClobber(t *testing.T) {
 	for _, observed := range []string{"no", "on-failure"} {
-		checkLostUpdate(t, observed)
-	}
-}
-
-func checkLostUpdate(t *testing.T, observed string) {
-	id := strings.Repeat("a", 64)
-	x := change{DockerOperation: DockerOperation{Action: "policy", Value: "always", Name: "web", ID: id}}
-	x.info.HostConfig.RestartPolicy.Name = "no"
-	x.info.State.Status = "exited"
-	calls := 0
-	h := scriptedEngine(func(r *http.Request) (int, any) {
-		if r.Method == "POST" {
-			calls++
-			return 0, nil
+		id := strings.Repeat("a", 64)
+		x := change{DockerOperation: DockerOperation{Action: "policy", Value: "always", Name: "web", ID: id}}
+		x.info.HostConfig.RestartPolicy.Name = "no"
+		x.info.State.Status = "exited"
+		calls := 0
+		h := scriptedEngine(func(r *http.Request) (int, any) {
+			if r.Method == "POST" {
+				calls++
+				return 0, nil
+			}
+			return 200, map[string]any{"Id": id, "Name": "/web", "State": map[string]string{"Status": "exited"}, "HostConfig": map[string]policy{"RestartPolicy": {Name: observed}}}
+		})
+		result := x.apply(engine{&http.Client{Transport: h}, t.Context(), func() bool { return true }})
+		if result != "uncertain" || calls != 1 {
+			t.Fatal(result, calls)
 		}
-		return 200, map[string]any{"Id": id, "Name": "/web", "State": map[string]string{"Status": "exited"}, "HostConfig": map[string]policy{"RestartPolicy": {Name: observed}}}
-	})
-	result := x.apply(engine{&http.Client{Transport: h}, t.Context(), func() bool { return true }})
-	if result != "uncertain" || calls != 1 {
-		t.Fatal(result, calls)
 	}
 }

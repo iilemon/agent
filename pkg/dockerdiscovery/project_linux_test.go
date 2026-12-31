@@ -110,6 +110,8 @@ func TestComposeAdmission(t *testing.T) {
 	labels := map[string]string{compose + "project": "demo", compose + "service": "db", compose + "project.working_dir": filepath.Dir(f.path), compose + "project.config_files": f.path, compose + "container-number": "1", compose + "config-hash": strings.Repeat("b", 64), compose + "oneoff": "False"}
 	info := inspection{ID: id, Name: "/demo-db-1"}
 	info.State.Status = "running"
+	info.HostConfig.NetworkMode = "host"
+	info.HostConfig.Binds = []string{"/app:/data"}
 	info.Config.Labels = labels
 	rows := []map[string]any{{"Id": id, "Labels": labels}}
 	e := engine{&http.Client{Transport: scriptedEngine(func(r *http.Request) (int, any) {
@@ -163,9 +165,7 @@ func TestComposeAdmission(t *testing.T) {
 		t.Fatal("stopped replica missing")
 	}
 	rows = rows[:1]
-	t.Setenv("NDM_COMPOSE_ROOT", "/")
-	reject("compose_path")
-	for _, root := range []string{"", "relative", filepath.Dir(f.path) + "2"} {
+	for _, root := range []string{"/", "", "relative", filepath.Dir(f.path) + "2"} {
 		t.Setenv("NDM_COMPOSE_ROOT", root)
 		reject("compose_path")
 	}
@@ -185,29 +185,6 @@ func TestComposeAdmission(t *testing.T) {
 	}
 }
 
-func TestComposeLiteralIdentity(t *testing.T) {
-	x := change{DockerOperation: DockerOperation{Name: "demo-db-1"}}
-	x.name, x.service = "demo", "db"
-	x.info.Config.Image = "local:tag"
-	x.info.Image = "sha256:" + strings.Repeat("b", 64)
-	x.info.Config.Labels = map[string]string{compose + "image": x.info.Image, compose + "container-number": "1"}
-	x.file = &projectFile{before: []byte("services: {db: {image: 'local:tag'}}")}
-	if !x.literalService() {
-		t.Fatal("static service")
-	}
-	for _, source := range []string{
-		"credentials: {image: 'local:tag'}",
-		"services: {db: {image: 'other:tag'}}",
-		"services: {db: {image: 'local:tag', container_name: other}}",
-		"services: {db: {image: 'local:tag'}, db: {image: 'other:tag'}}",
-	} {
-		x.file.before = []byte(source)
-		if x.literalService() {
-			t.Fatal("ambiguous or unrelated source")
-		}
-	}
-}
-
 func TestComposeFiles(t *testing.T) {
 	first := projectFixture(t)
 	dir := filepath.Dir(first.path)
@@ -217,7 +194,7 @@ func TestComposeFiles(t *testing.T) {
 	}
 	source := func(index int) *change {
 		x := &change{DockerOperation: DockerOperation{File: index}}
-		x.dir, x.paths = dir, first.path+","+second
+		x.dir, x.paths = filepath.Dir(dir), first.path+","+second
 		if !x.sources() {
 			t.Fatal("file set")
 		}
@@ -247,11 +224,16 @@ func TestControlDeleteReconciliation(t *testing.T) {
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			old, next := strings.Repeat("a", 64), strings.Repeat("b", 64)
-			x := change{DockerOperation: DockerOperation{ID: old, Name: "web", Action: "port"}, key: "80/tcp", before: "8080", after: "8081", raw: map[string]json.RawMessage{"Config": json.RawMessage("{}"), "HostConfig": json.RawMessage("{}")}}
+			x := change{
+				DockerOperation: DockerOperation{ID: old, Name: "web", Action: "port"},
+				pins:            map[string][]binding{"80/tcp": {{"127.0.0.1", "8081"}}},
+				raw:             map[string]json.RawMessage{"Config": json.RawMessage("{}"), "HostConfig": json.RawMessage("{}")},
+			}
 			x.info.Image = "sha256:" + strings.Repeat("c", 64)
 			x.info.State.Status = "running"
 			x.info.HostConfig.NetworkMode = "bridge"
-			x.info.HostConfig.PortBindings = map[string][]binding{x.key: {{"127.0.0.1", "8080"}}}
+			x.info.HostConfig.ReadonlyRootfs = true
+			x.info.HostConfig.PortBindings = map[string][]binding{"80/tcp": {{"127.0.0.1", "8080"}}}
 			oldName, oldState, nextState := "web", "running", "created"
 			var deletes int
 			h := scriptedEngine(func(r *http.Request) (int, any) {
@@ -303,7 +285,7 @@ func TestControlDeleteReconciliation(t *testing.T) {
 					}
 					id, name, state, port = old, oldName, oldState, "8080"
 				}
-				return 200, map[string]any{"Id": id, "Image": x.info.Image, "Name": "/" + name, "State": map[string]string{"Status": state}, "HostConfig": hostSettings{NetworkMode: "bridge", ReadonlyRootfs: true, PortBindings: map[string][]binding{x.key: {{"127.0.0.1", port}}}}}
+				return 200, map[string]any{"Id": id, "Image": x.info.Image, "Name": "/" + name, "State": map[string]string{"Status": state}, "HostConfig": hostSettings{NetworkMode: "bridge", ReadonlyRootfs: true, PortBindings: map[string][]binding{"80/tcp": {{"127.0.0.1", port}}}}}
 			})
 			result := x.apply(engine{&http.Client{Transport: h}, t.Context(), func() bool { return true }})
 			if result != tc.result || deletes != 1 {

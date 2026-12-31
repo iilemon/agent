@@ -46,9 +46,8 @@ func localProjectPath(path string) bool {
 
 // Walk from / without following links, even if an ancestor changes between
 // checks. Only root-owned sticky ancestors may be shared (e.g. /tmp).
-func (f *projectFile) projectDir() *os.File {
-	path := f.path
-	if !localProjectPath(path) {
+func projectDir(dir string, readOnly bool) *os.File {
+	if dir == "/" || !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
 		return nil
 	}
 	const flags = unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
@@ -56,7 +55,7 @@ func (f *projectFile) projectDir() *os.File {
 	if err != nil {
 		return nil
 	}
-	parts := strings.Split(filepath.Dir(path)[1:], "/")
+	parts := strings.Split(dir[1:], "/")
 	for i, part := range parts {
 		leaf := i == len(parts)-1
 		mode := unix.O_PATH
@@ -70,7 +69,7 @@ func (f *projectFile) projectDir() *os.File {
 		}
 		fd = next
 		var st unix.Stat_t
-		if unix.Fstat(fd, &st) != nil || leaf && (st.Mode&0500 != 0500 || !f.readOnly && st.Mode&0200 == 0) ||
+		if unix.Fstat(fd, &st) != nil || leaf && (st.Mode&0500 != 0500 || !readOnly && st.Mode&0200 == 0) ||
 			int(st.Uid) != os.Geteuid() && (leaf || st.Uid != 0) ||
 			st.Mode&0022 != 0 && (leaf || st.Uid != 0 || st.Mode&unix.S_ISVTX == 0) {
 			unix.Close(fd)
@@ -79,10 +78,10 @@ func (f *projectFile) projectDir() *os.File {
 	}
 	// Network and pseudo-filesystems do not establish a local source.
 	var fs unix.Statfs_t
-	if unix.Fstatfs(fd, &fs) == nil && (f.readOnly || fs.Flags&unix.ST_RDONLY == 0) {
+	if unix.Fstatfs(fd, &fs) == nil && (readOnly || fs.Flags&unix.ST_RDONLY == 0) {
 		switch uint32(fs.Type) {
 		case unix.EXT4_SUPER_MAGIC, unix.XFS_SUPER_MAGIC, unix.TMPFS_MAGIC, unix.OVERLAYFS_SUPER_MAGIC, unix.BTRFS_SUPER_MAGIC, unix.F2FS_SUPER_MAGIC:
-			return os.NewFile(uintptr(fd), filepath.Dir(path))
+			return os.NewFile(uintptr(fd), dir)
 		}
 	}
 	unix.Close(fd)
@@ -111,7 +110,10 @@ func openProject(path string, readOnly bool) *projectFile {
 }
 
 func (f *projectFile) read() []byte {
-	dir := f.projectDir()
+	if !localProjectPath(f.path) {
+		return nil
+	}
+	dir := projectDir(filepath.Dir(f.path), f.readOnly)
 	if dir == nil {
 		return nil
 	}
@@ -185,7 +187,7 @@ func (f *projectFile) swap(undo bool) bool {
 		if f.lock != nil {
 			return false
 		}
-		dir := f.projectDir()
+		dir := projectDir(filepath.Dir(f.path), f.readOnly)
 		if dir == nil {
 			return false
 		}

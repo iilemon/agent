@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os/exec"
@@ -14,8 +15,6 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
-
-	"sigs.k8s.io/yaml"
 )
 
 const compose = "com.docker.compose."
@@ -76,22 +75,30 @@ func (p *projectOperation) hash(ctx context.Context, data []byte) string {
 	return hash
 }
 
-// Without Compose only a literal service in one file can be verified.
-// Never interpolate or use this fallback for writes.
-func (x *change) literalService() bool {
-	l := x.info.Config.Labels
-	var doc map[string]any
-	if l[compose+"image"] != x.info.Image || !strings.HasPrefix(x.info.Image, "sha256:") ||
-		!validID(x.info.Image[7:]) || yaml.UnmarshalStrict(x.file.before, &doc) != nil {
-		return false
+// Let Compose resolve overrides, interpolation and deployment replicas.
+// Preserve a CLI-only scale when the merged project specifies no count.
+func (p *projectOperation) targetCount(ctx context.Context) int {
+	out, ok := p.run(ctx, p.file.after, "config", "--format", "json", "--", p.service)
+	var project struct {
+		Services map[string]struct {
+			Scale  *int
+			Deploy struct{ Replicas *int }
+		}
 	}
-	services, _ := doc["services"].(map[string]any)
-	target, _ := services[x.service].(map[string]any)
-	name, _ := target["container_name"].(string)
-	if name == "" {
-		name = x.name + "-" + x.service + "-" + l[compose+"container-number"]
+	if !ok || json.Unmarshal(out, &project) != nil {
+		return 0
 	}
-	return name == x.Name && x.info.Config.Image != "" && target["image"] == x.info.Config.Image
+	service, ok := project.Services[p.service]
+	if !ok {
+		return 0
+	}
+	if service.Scale != nil {
+		return *service.Scale
+	}
+	if service.Deploy.Replicas != nil {
+		return *service.Deploy.Replicas
+	}
+	return len(p.originalReplicas)
 }
 
 type replica struct{ id, state string }
@@ -136,11 +143,18 @@ func (p *projectOperation) members(e engine, hash string) []replica {
 // The dashboard can only send an index, never a path or command.
 func (x *change) sources() bool {
 	paths := strings.SplitN(x.paths, ",", 65)
-	if x.File < 0 || x.File >= len(paths) || len(paths) > 64 || !filepath.IsAbs(x.dir) || filepath.Clean(x.dir) != x.dir || x.dir != filepath.Dir(paths[0]) {
+	if x.File < 0 || x.File >= len(paths) || len(paths) > 64 || !filepath.IsAbs(x.dir) || filepath.Clean(x.dir) != x.dir {
 		return false
 	}
+	if x.dir != filepath.Dir(paths[0]) {
+		dir := projectDir(x.dir, true)
+		if dir == nil {
+			return false
+		}
+		dir.Close()
+	}
 	h := sha256.New()
-	fmt.Fprint(h, x.File, x.originalReplicas)
+	fmt.Fprint(h, x.File, x.dir, x.originalReplicas)
 	for i, path := range paths {
 		if slices.Contains(paths[:i], path) {
 			return false
@@ -209,7 +223,7 @@ func (x *change) project(e engine) bool {
 	}
 	x.reason = "compose_cli"
 	if hash == "" {
-		return x.YAML == "" && len(x.files) == 1 && x.literalService() && x.intact(false)
+		return false
 	}
 	x.reason = "compose_mismatch"
 	if hash != old {
@@ -223,7 +237,8 @@ func (x *change) project(e engine) bool {
 	if bytes.Equal(x.beforeYAML, x.file.after) {
 		return false
 	}
-	if _, ok := x.run(e.ctx, x.file.after, "config", "-q"); !ok {
+	x.replicas = x.targetCount(e.ctx)
+	if x.replicas < 1 {
 		return false
 	}
 	x.resolved = x.hash(e.ctx, x.file.after)
@@ -231,13 +246,13 @@ func (x *change) project(e engine) bool {
 	return x.resolved != "" && x.intact(false)
 }
 
-func (p *projectOperation) up(e engine) bool {
+func (p *projectOperation) up(e engine, count int) bool {
 	if !e.allowed() {
 		return false
 	}
-	// Preserve the existing count, including replicas created via --scale.
+	// Apply the exact replica count shown in the preview.
 	_, ok := p.run(e.ctx, nil, "up", "-d", "--no-deps", "--no-build", "--pull", "never",
-		"--scale", p.service+"="+strconv.Itoa(p.replicas), "--wait", "--", p.service)
+		"--scale", p.service+"="+strconv.Itoa(count), "--wait", "--", p.service)
 	// A service without a healthcheck may exit just after Compose returns.
 	if ok {
 		select {
@@ -263,7 +278,7 @@ func (x *change) deploy(e, recovery engine) string {
 	if !p.intact(true) {
 		return "uncertain"
 	}
-	ok := p.up(e)
+	ok := p.up(e, p.replicas)
 	rows := p.members(e, p.resolved)
 	if e.ctx.Err() != nil || !p.intact(true) {
 		return "uncertain"
@@ -281,9 +296,9 @@ func (x *change) deploy(e, recovery engine) string {
 	if unchanged {
 		return "reverted"
 	}
-	if allRunning(p.originalReplicas) && p.up(recovery) {
+	if allRunning(p.originalReplicas) && p.up(recovery, len(p.originalReplicas)) {
 		restored := p.members(recovery, old)
-		if len(restored) == p.replicas && allRunning(restored) && p.intact(false) {
+		if len(restored) == len(p.originalReplicas) && allRunning(restored) && p.intact(false) {
 			return "reverted"
 		}
 	}
