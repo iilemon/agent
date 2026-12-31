@@ -152,6 +152,7 @@ func TestComposeScope(t *testing.T) {
 	for _, modified := range []string{
 		strings.Replace(current, `"web"}`, `"other"}`, 1),
 		strings.Replace(current, "lab:local", "other", 1),
+		strings.Replace(current, `"command"`, `"env_file":["extra.env"],"command"`, 1),
 		strings.Replace(current, `"command"`, `"volumes":["test"],"command"`, 1),
 		strings.Replace(current, `"command"`, `"privileged":true,"command"`, 1),
 		strings.Replace(current, `"command"`, `"container_name":"other","command"`, 1),

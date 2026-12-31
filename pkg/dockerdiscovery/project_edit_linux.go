@@ -65,7 +65,7 @@ func (p *projectOperation) hash(ctx context.Context, data []byte) string {
 // Compare the CLI's resolved project (including inactive profiles) excluding
 // the selected service. Never install or return the rendered representation.
 func (x *change) model(ctx context.Context, data []byte) map[string]any {
-	out, ok := x.run(ctx, data, "--profile", "*", "config", "--format", "json")
+	out, ok := x.run(ctx, data, "--profile", "*", "config", "--no-env-resolution", "--format", "json")
 	if !ok {
 		return nil
 	}
