@@ -70,14 +70,14 @@ type policy struct {
 	MaximumRetryCount int
 }
 type hostSettings struct {
-	AutoRemove, Privileged, ReadonlyRootfs, PublishAllPorts              bool
-	NetworkMode, PidMode, IpcMode, UTSMode, UsernsMode, Runtime          string
-	PortBindings                                                         map[string][]binding
-	RestartPolicy                                                        policy
-	NanoCpus, Memory, MemorySwap, CpuPeriod, CpuQuota, MemoryReservation int64
-	Binds, CapAdd, VolumesFrom, Links, SecurityOpt                       []string
-	Devices, DeviceRequests, Mounts                                      []json.RawMessage
-	Tmpfs                                                                map[string]string
+	AutoRemove, Privileged, ReadonlyRootfs, PublishAllPorts     bool
+	NetworkMode, PidMode, IpcMode, UTSMode, UsernsMode, Runtime string
+	PortBindings                                                map[string][]binding
+	RestartPolicy                                               policy
+
+	Binds, CapAdd, VolumesFrom, Links, SecurityOpt []string
+	Devices, DeviceRequests, Mounts                []json.RawMessage
+	Tmpfs                                          map[string]string
 }
 type inspection struct {
 	ID, Name, Image, Created string
@@ -108,8 +108,7 @@ type change struct {
 	compose       bool
 	reason        string
 	projectOperation
-	key               string
-	updated, original map[string]any
+	key string
 }
 
 type engine struct {
@@ -302,12 +301,6 @@ func (x *change) prepare(e engine) bool {
 	if x.compose || running && r.State.Health != nil && r.State.Health.Status != "healthy" {
 		return false
 	}
-	x.original = map[string]any{}
-	x.updated = map[string]any{}
-	n, err := strconv.ParseInt(x.Value, 10, 64)
-	if x.Action != "policy" && (err != nil || strconv.FormatInt(n, 10) != x.Value) {
-		return false
-	}
 	switch x.Action {
 	case "policy":
 		switch x.Value {
@@ -319,32 +312,11 @@ func (x *change) prepare(e engine) bool {
 		if h.RestartPolicy.MaximumRetryCount != 0 {
 			return false
 		}
-		x.original["RestartPolicy"] = h.RestartPolicy
-		x.updated["RestartPolicy"] = policy{Name: x.Value}
-	case "cpu":
-		var limits struct{ CpuCfsQuota, CpuCfsPeriod bool }
-		if !e.call("GET", "/info", nil, &limits) || !limits.CpuCfsQuota || !limits.CpuCfsPeriod || h.NanoCpus == 0 {
-			return false
-		}
-		if n < 10 || n > 64000 || h.CpuPeriod != 0 || h.CpuQuota != 0 || h.NanoCpus%1000000 != 0 {
-			return false
-		}
-		x.before = strconv.FormatInt(h.NanoCpus/1000000, 10)
-		x.original["NanoCpus"] = h.NanoCpus
-		x.updated["NanoCpus"] = n * 1000000
-	case "memory":
-		var limits struct{ MemoryLimit bool }
-		if !e.call("GET", "/info", nil, &limits) || !limits.MemoryLimit {
-			return false
-		}
-		if n < 64 || n > 1048576 || h.Memory%1048576 != 0 || h.MemoryReservation > n*1048576 || h.MemorySwap > 0 && h.MemorySwap < n*1048576 || h.Memory == 0 {
-			return false
-		}
-		// A first limit cannot be removed reliably with the update endpoint.
-		x.before = strconv.FormatInt(h.Memory/1048576, 10)
-		x.original["Memory"] = h.Memory
-		x.updated["Memory"] = n * 1048576
 	case "port":
+		n, err := strconv.ParseInt(x.Value, 10, 64)
+		if err != nil || strconv.FormatInt(n, 10) != x.Value {
+			return false
+		}
 		if !running || !h.ReadonlyRootfs || len(h.SecurityOpt) > 0 || h.Runtime != "" && h.Runtime != "runc" || !strings.HasPrefix(r.Image, "sha256:") || !validID(strings.TrimPrefix(r.Image, "sha256:")) || len(r.Mounts)+len(h.Mounts)+len(h.Tmpfs)+len(r.Config.Volumes) > 0 || h.PublishAllPorts || len(h.PortBindings) != 1 || n < 1024 || n > 65535 || x.Old < 1 || x.Old > 65535 || len(r.NetworkSettings.Networks) != 1 || h.NetworkMode != "bridge" && h.NetworkMode != "default" {
 			return false
 		}
@@ -375,10 +347,7 @@ func (x *change) prepare(e engine) bool {
 		return false
 	}
 	x.after = x.Value
-	if x.before == x.after {
-		return false
-	}
-	return true
+	return x.before != x.after
 }
 func (e engine) action(id, action string) bool {
 	return validID(id) && e.call("POST", "/containers/"+id+"/"+action, nil, nil)
@@ -392,33 +361,20 @@ const (
 	failed
 )
 
-func settingsMatch(h hostSettings, update map[string]any) bool {
-	if v, ok := update["RestartPolicy"]; ok && v != h.RestartPolicy {
-		return false
-	}
-	if v, ok := update["Memory"]; ok && v != h.Memory {
-		return false
-	}
-	if v, ok := update["NanoCpus"]; ok && v != h.NanoCpus {
-		return false
-	}
-	return true
-}
-
 func healthy(r inspection) bool {
 	return r.State.Status == "running" && (r.State.Health == nil || r.State.Health.Status == "healthy")
 }
 
 // "starting" and transport loss are not failed health checks. Never tear
 // down a replacement just because the verification budget ran out.
-func (e engine) verify(id, name string, live bool, update map[string]any) verification {
+func (e engine) verify(id, name string, live bool, want *policy) verification {
 	ctx, cancel := context.WithTimeout(e.ctx, 12*time.Second)
 	defer cancel()
 	e.ctx = ctx
 	stable := false
 	for ctx.Err() == nil {
 		r, _, ok := e.inspect(id)
-		if !ok || r.Name != "/"+name || !settingsMatch(r.HostConfig, update) {
+		if !ok || r.Name != "/"+name || want != nil && r.HostConfig.RestartPolicy != *want {
 			return pending
 		}
 		switch {
@@ -487,9 +443,9 @@ func (e engine) remove(id, name string) bool {
 	// Lost acknowledgement. Only a definite absence resolves it.
 	return e.request("GET", "/containers/"+id+"/json", nil, nil) == http.StatusNotFound
 }
-func (e engine) update(id string, values map[string]any) (bool, bool) {
+func (e engine) update(id string, value policy) (bool, bool) {
 	var response struct{ Warnings []string }
-	status := e.request("POST", "/containers/"+id+"/update", values, &response)
+	status := e.request("POST", "/containers/"+id+"/update", map[string]policy{"RestartPolicy": value}, &response)
 	return status == http.StatusOK && len(response.Warnings) == 0, status != 0
 }
 
@@ -539,30 +495,31 @@ func (x *change) apply(e engine) string {
 }
 
 func (x *change) update(e, recovery engine, running bool) string {
-	applied, answered := e.update(x.ID, x.updated)
+	original, updated := x.info.HostConfig.RestartPolicy, policy{Name: x.Value}
+	applied, answered := e.update(x.ID, updated)
 	if applied {
-		switch e.verify(x.ID, x.Name, running, x.updated) {
+		switch e.verify(x.ID, x.Name, running, &updated) {
 		case verified:
 			return "done"
 		case pending:
 			return "uncertain"
 		}
 	}
-	// An external resource edit or a lost reply is not permission to
+	// An concurrent policy edit or a lost reply is not permission to
 	// unconditionally overwrite the current value with our preview.
 	r, _, ok := recovery.inspect(x.ID)
 	if !ok || r.Name != "/"+x.Name || r.State.Status != x.info.State.Status {
 		return "uncertain"
 	}
-	if settingsMatch(r.HostConfig, x.updated) {
-		if restored, _ := recovery.update(x.ID, x.original); !restored {
+	if r.HostConfig.RestartPolicy == updated {
+		if restored, _ := recovery.update(x.ID, original); !restored {
 			return "uncertain"
 		}
-	} else if !answered || !settingsMatch(r.HostConfig, x.original) {
+	} else if !answered || r.HostConfig.RestartPolicy != original {
 		// After a timeout the original value might still change underneath us.
 		return "uncertain"
 	}
-	if recovery.verify(x.ID, x.Name, running, x.original) == verified {
+	if recovery.verify(x.ID, x.Name, running, &original) == verified {
 		return "reverted"
 	}
 	return "uncertain"

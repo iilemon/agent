@@ -80,14 +80,15 @@ func TestControlHealthWindow(t *testing.T) {
 }
 
 func TestControlLostUpdateDoesNotClobber(t *testing.T) {
-	for _, observed := range []int{128, 384} {
+	for _, observed := range []string{"no", "on-failure"} {
 		checkLostUpdate(t, observed)
 	}
 }
 
-func checkLostUpdate(t *testing.T, observed int) {
+func checkLostUpdate(t *testing.T, observed string) {
 	id := strings.Repeat("a", 64)
-	x := change{DockerOperation: DockerOperation{Action: "memory", Name: "web", ID: id}, original: map[string]any{"Memory": int64(128)}, updated: map[string]any{"Memory": int64(256)}}
+	x := change{DockerOperation: DockerOperation{Action: "policy", Value: "always", Name: "web", ID: id}}
+	x.info.HostConfig.RestartPolicy.Name = "no"
 	x.info.State.Status = "exited"
 	calls := 0
 	h := scriptedEngine(func(r *http.Request) (int, any) {
@@ -95,7 +96,7 @@ func checkLostUpdate(t *testing.T, observed int) {
 			calls++
 			return 0, nil
 		}
-		return 200, map[string]any{"Id": id, "Name": "/web", "State": map[string]string{"Status": "exited"}, "HostConfig": map[string]int{"Memory": observed}}
+		return 200, map[string]any{"Id": id, "Name": "/web", "State": map[string]string{"Status": "exited"}, "HostConfig": map[string]policy{"RestartPolicy": {Name: observed}}}
 	})
 	result := x.apply(engine{&http.Client{Transport: h}, t.Context(), func() bool { return true }})
 	if result != "uncertain" || calls != 1 {

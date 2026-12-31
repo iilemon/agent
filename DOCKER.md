@@ -86,30 +86,29 @@ be a clean absolute directory other than `/`. An empty or invalid value denies
 access. The limit applies to the project file. Compose can resolve external
 references and grant host privileges.
 
-* One UTF-8 .yml or .yaml file up to 64 KiB in its labeled working directory.
-  Custom `-p` and `-f`, spaces, nested paths and static container names work.
-  Ambiguous paths, multiple files, remote sources and links are unsupported.
-* Agent-owned directory and single-link regular file without shared writes.
-  Reading permits a read-only directory, file or filesystem. Single-file
-  bind mounts remain unsupported. Editing requires a writable directory and
-  file (0600, 0640 or 0644).
-  Ancestors must belong to root or the agent, without shared writes except
-  root-owned sticky parents. Requires openat2 and a local filesystem such as
-  ext4, XFS, tmpfs, overlay, Btrfs or F2FS. No ACLs or extended attributes.
-* Reading requires a unique local project and service instance with matching
-  image and name, even when stopped or unhealthy. A conflicting Compose hash
-  blocks access. If the CLI cannot resolve the hash, the file must identify
-  the service, image and container name without interpolation, and the engine
-  image ID must match the Compose label.
-* Preview and confirmation require a healthy running instance, a matching
-  `config --hash`, Docker at `/usr/bin/docker` or `/usr/local/bin/docker` and a
-  system Compose plugin. The CLI runs in a restricted environment. Validate
-  the proposed file with `config -q` and compare resolved models in memory.
-  Only the target service can change. Keep its name, image, single instance
-  and persistent volume identities for recovery. Builds and providers are
-  unsupported. The agent writes the submitted text and runs
-  `up -d --no-deps --no-build --pull never -- SERVICE`. This may recreate
-  the selected container and discard its writable layer.
+* The editor opens one UTF-8 YAML file at a time, in the order of the
+  project's original `-f` arguments. The selector is an index into the
+  files reported by the engine, never a remote path. Each file must be
+  local, single-link and at most 64 KiB. Up to 64 files are supported.
+  Avoid commas in paths (Compose uses commas as the delimiter).
+* The agent must own each file and its directory. No links, shared writes,
+  single-file bind mounts or extra file attributes. Editing requires write
+  access to the selected file and directory. Reading works on read-only
+  filesystems. A local filesystem and Linux openat2 are required.
+* Install Docker at `/usr/bin/docker` or `/usr/local/bin/docker` with a
+  system Compose plugin. The agent checks project identity with
+  `config --hash` and validates proposed edits using `config -q` in the
+  original project directory. Compose runs with a restricted environment.
+  Without the plugin, a single file with a verifiable literal service can
+  still be read.
+* Confirmation writes **only the selected file** and applies **only the
+  selected service**, including its stopped replicas. The command is
+  `up -d --no-deps --no-build --pull never --scale SERVICE=N --wait -- SERVICE`
+  where N is the existing replica count. A new image must already be local.
+  Changes to other services and any new scale settings are saved for a
+  later project deployment. Review the whole change, especially shared
+  settings, volumes and environment references. Recreating containers may
+  discard their writable layers.
 
 Exclude other writers. Advisory locks and a file revision cannot make the
 Engine and atomic file replacement transactional. Replacement preserves
@@ -126,12 +125,12 @@ health start period can leave an operation unresolved. Stops request graceful
 exit only. The engine may still be stopping after an HTTP timeout.
 
 * `done` reports confirmed completion. `reverted` reports a verified return
-  to the previous state. `refused` and `conflict` require checking eligibility
+  to the previous service configuration. `refused` and `conflict` require checking eligibility
   or requesting a new preview.
 * On `uncertain`, a timeout or a missing response, **do not resubmit**.
   Suspend other writers. Compare the original full ID, current name and ID,
   any retained `ndm-<first 24 old ID characters>` object, running state,
-  health, pinned image, loopback bindings or actual resource limits against
+  health, image, volume bindings, ports and restart policy against
   the preview and the project file. Preserve both objects and any volumes
   until the intended state is confirmed. An ambiguous result may leave the
   proposed file in place. Restore consistency under exclusive local control

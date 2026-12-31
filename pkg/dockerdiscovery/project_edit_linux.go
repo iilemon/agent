@@ -26,7 +26,8 @@ type projectOperation struct {
 	conflict                          bool
 	file                              *projectFile
 	files                             []*projectFile
-	names, ids                        []string
+	names                             []string
+	originalReplicas                  []replica
 	replicas                          int
 	docker, dir, name, service, paths string
 }
@@ -93,19 +94,21 @@ func (x *change) literalService() bool {
 	return name == x.Name && x.info.Config.Image != "" && target["image"] == x.info.Config.Image
 }
 
+type replica struct{ id, state string }
+
 // Use the real service members, including stopped replicas. Exclude one-offs.
 // Ambiguous projects or duplicate replica numbers may indicate an in-flight
 // replacement. Do not edit while the service membership is changing.
-func (p *projectOperation) members(e engine, hash string) []string {
+func (p *projectOperation) members(e engine, hash string) []replica {
 	var rows []struct {
-		ID     string
-		Labels map[string]string
+		ID, State string
+		Labels    map[string]string
 	}
 	if !e.call("GET", "/containers/json?all=1", nil, &rows) {
 		return nil
 	}
 	seen := map[string]bool{}
-	var ids []string
+	var ids []replica
 	for _, r := range rows {
 		l := r.Labels
 		if l[compose+"project"] != p.name || strings.EqualFold(l[compose+"oneoff"], "true") {
@@ -123,9 +126,9 @@ func (p *projectOperation) members(e engine, hash string) []string {
 			return nil
 		}
 		seen[n] = true
-		ids = append(ids, r.ID)
+		ids = append(ids, replica{r.ID, r.State})
 	}
-	slices.Sort(ids)
+	slices.SortFunc(ids, func(a, b replica) int { return strings.Compare(a.id, b.id) })
 	return ids
 }
 
@@ -137,7 +140,7 @@ func (x *change) sources() bool {
 		return false
 	}
 	h := sha256.New()
-	fmt.Fprint(h, x.File, x.ids)
+	fmt.Fprint(h, x.File, x.originalReplicas)
 	for i, path := range paths {
 		if slices.Contains(paths[:i], path) {
 			return false
@@ -180,9 +183,9 @@ func (x *change) project(e engine) bool {
 		return false
 	}
 	x.reason = "compose_mismatch"
-	x.ids = x.members(e, old)
-	x.replicas = len(x.ids)
-	if !slices.Contains(x.ids, x.ID) || !e.allowed() {
+	x.originalReplicas = x.members(e, old)
+	x.replicas = len(x.originalReplicas)
+	if !slices.ContainsFunc(x.originalReplicas, func(r replica) bool { return r.id == x.ID }) || !e.allowed() {
 		return false
 	}
 	x.reason = "compose_path"
@@ -228,55 +231,61 @@ func (x *change) project(e engine) bool {
 	return x.resolved != "" && x.intact(false)
 }
 
-func (p *projectOperation) up(e engine, hash string) bool {
+func (p *projectOperation) up(e engine) bool {
 	if !e.allowed() {
 		return false
 	}
-	// A previous --scale is not necessarily present in the file. Never shrink
-	// the service to its default just because an administrator changed a field.
+	// Preserve the existing count, including replicas created via --scale.
 	_, ok := p.run(e.ctx, nil, "up", "-d", "--no-deps", "--no-build", "--pull", "never",
 		"--scale", p.service+"="+strconv.Itoa(p.replicas), "--wait", "--", p.service)
-	if !ok {
-		return false
-	}
-	// Catch immediately exiting processes even for services with no healthcheck.
-	select {
-	case <-time.After(250 * time.Millisecond):
-	case <-e.ctx.Done():
-		return false
-	}
-	ids := p.members(e, hash)
-	if len(ids) != p.replicas {
-		return false
-	}
-	for _, id := range ids {
-		r, _, ok := e.inspect(id)
-		if !ok || !healthy(r) {
+	// A service without a healthcheck may exit just after Compose returns.
+	if ok {
+		select {
+		case <-time.After(250 * time.Millisecond):
+		case <-e.ctx.Done():
 			return false
 		}
 	}
-	return true
+	return ok
+}
+
+func allRunning(rows []replica) bool {
+	return !slices.ContainsFunc(rows, func(r replica) bool { return r.state != "running" })
 }
 
 func (x *change) deploy(e, recovery engine) string {
 	p := &x.projectOperation
 	old := x.info.Config.Labels[compose+"config-hash"]
 	defer p.file.release()
-	if !slices.Equal(p.ids, p.members(e, old)) || !e.allowed() || !p.intact(false) || !p.file.swap(false) {
+	if !slices.Equal(p.originalReplicas, p.members(e, old)) || !e.allowed() || !p.intact(false) || !p.file.swap(false) {
 		return "conflict"
 	}
 	if !p.intact(true) {
 		return "uncertain"
 	}
-	ok := p.up(e, p.resolved)
+	ok := p.up(e)
+	rows := p.members(e, p.resolved)
 	if e.ctx.Err() != nil || !p.intact(true) {
 		return "uncertain"
 	}
-	if ok {
+	if ok && len(rows) == p.replicas && allRunning(rows) {
 		return "done"
 	}
-	if recovery.allowed() && p.file.swap(true) && p.intact(false) && p.up(recovery, old) && p.intact(false) {
+
+	// Never reapply on an ambiguous engine result or a partially replaced
+	// service. If no instance changed, only restore the selected file.
+	unchanged := slices.Equal(p.originalReplicas, p.members(recovery, old))
+	if (!unchanged && len(rows) != p.replicas) || !recovery.allowed() || !p.file.swap(true) || !p.intact(false) {
+		return "uncertain"
+	}
+	if unchanged {
 		return "reverted"
+	}
+	if allRunning(p.originalReplicas) && p.up(recovery) {
+		restored := p.members(recovery, old)
+		if len(restored) == p.replicas && allRunning(restored) && p.intact(false) {
+			return "reverted"
+		}
 	}
 	return "uncertain"
 }
