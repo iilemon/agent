@@ -124,8 +124,8 @@ func (x *change) sameService(target map[string]any) bool {
 	return name == x.Name && x.info.Config.Image != "" && target["image"] == x.info.Config.Image
 }
 
-// Without a working plugin, accept only an unambiguous literal identity.
-// Never interpolate, regenerate YAML or use this fallback for deployment.
+// A literal identity lets reads work without rendering the entire project.
+// Never interpolate, regenerate YAML or use this check for deployment.
 func (x *change) literalService() bool {
 	var doc map[string]any
 	if x.info.Config.Labels[compose+"image"] != x.info.Image || !strings.HasPrefix(x.info.Image, "sha256:") ||
@@ -211,18 +211,18 @@ func (x *change) project(e engine) bool {
 	if x.docker != "" {
 		hash = x.hash(e.ctx, f.before)
 	}
-	if hash == "" {
-		if x.YAML != "" || !x.literalService() {
+	if hash != "" {
+		x.reason = "compose_mismatch"
+		if hash != l[compose+"config-hash"] {
 			return false
 		}
-	} else if hash != l[compose+"config-hash"] {
-		x.reason = "compose_mismatch"
-		return false
 	}
-	x.reason = "compose_mismatch"
 	if x.YAML == "" {
 		x.beforeYAML = f.before
-		return (hash == "" || x.model(e.ctx, f.before) != nil) && f.matches(f.before)
+		return (x.literalService() || hash != "" && x.model(e.ctx, f.before) != nil) && f.matches(f.before)
+	}
+	if hash == "" {
+		return false
 	}
 	if !healthy(x.info) {
 		x.reason = "compose_unsafe"
