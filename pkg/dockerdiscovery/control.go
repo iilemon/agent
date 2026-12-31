@@ -40,6 +40,7 @@ type DockerReply struct {
 	Before  string `json:"before,omitempty"`
 	After   string `json:"after,omitempty"`
 	Compose bool   `json:"compose,omitempty"`
+	Reason  string `json:"reason,omitempty"`
 }
 
 // The sole pending preview is scoped to a task stream. A different preview
@@ -78,7 +79,7 @@ type inspection struct {
 	Config struct {
 		Image, Hostname, StopSignal string
 		Labels                      map[string]string
-		Cmd                         []string
+		Cmd, Entrypoint             []string
 		Volumes                     map[string]json.RawMessage
 	}
 	HostConfig      hostSettings
@@ -97,6 +98,7 @@ type change struct {
 	raw               map[string]json.RawMessage
 	before, after     string
 	compose           bool
+	reason            string
 	file              *projectFile
 	key               string
 	updated, original map[string]any
@@ -192,6 +194,12 @@ func (c *Controller) Handle(ctx context.Context, socket, raw string, allowed fun
 	e := engine{client, ctx, allowed}
 	x := change{DockerOperation: in.DockerOperation}
 	if !x.prepare(e) {
+		if token == "" && x.compose {
+			reply.Reason = x.reason
+			if reply.Reason == "" {
+				reply.Reason = "compose_unsafe"
+			}
+		}
 		return done()
 	}
 	spec, _ := json.Marshal([]any{x.info.ID, x.info.Created, x.info.Image, x.info.Name, x.info.State, x.raw["Config"], x.raw["HostConfig"], x.raw["Mounts"], x.info.NetworkSettings})
@@ -210,7 +218,7 @@ func (c *Controller) Handle(ctx context.Context, socket, raw string, allowed fun
 		return done()
 	}
 	if !allowed() || ctx.Err() != nil || !inWindow(in.Expires, time.Now()) || plan.digest != fingerprint || !time.Now().Before(plan.until) ||
-		(x.file != nil && (plan.source == nil || !os.SameFile(plan.source, x.file.source))) {
+		(x.file != nil && (plan.source == nil || !sameProjectSource(plan.source, x.file.source))) {
 		reply.Code = "conflict"
 		return done()
 	}
@@ -235,6 +243,11 @@ func (x *change) prepare(e engine) bool {
 	if !ok || r.Name != "/"+x.Name || r.State.Status != "running" && r.State.Status != "exited" {
 		return false
 	}
+	for k := range r.Config.Labels {
+		if strings.HasPrefix(k, "com.docker.compose.") {
+			x.compose = true
+		}
+	}
 	h := r.HostConfig
 	if r.Config.StopSignal != "" && r.Config.StopSignal != "SIGTERM" && r.Config.StopSignal != "15" {
 		return false
@@ -243,9 +256,6 @@ func (x *change) prepare(e engine) bool {
 		return false
 	}
 	for k := range r.Config.Labels {
-		if strings.HasPrefix(k, "com.docker.compose.") {
-			x.compose = true
-		}
 		if strings.HasPrefix(k, "com.docker.swarm.") || strings.HasPrefix(k, "io.kubernetes.") {
 			return false
 		}
@@ -259,6 +269,14 @@ func (x *change) prepare(e engine) bool {
 	x.info, x.raw = r, raw
 	x.before = r.State.Status
 	running := x.before == "running"
+	// Lifecycle operations never rewrite the project. They still require
+	// the same verified single-service identity as configuration changes.
+	switch x.Action {
+	case "start", "stop", "restart", "delete":
+		if x.compose && !x.project(e) {
+			return false
+		}
+	}
 	switch x.Action {
 	case "start":
 		x.after = "running"
@@ -480,6 +498,9 @@ func (x *change) apply(e engine) string {
 	e.ctx = forward
 	id := x.ID
 	running := x.info.State.Status == "running"
+	if x.file != nil && x.file.after == nil && !x.file.matches(x.file.before) {
+		return "conflict"
+	}
 	switch x.Action {
 	case "delete":
 		if e.remove(id, x.Name) {

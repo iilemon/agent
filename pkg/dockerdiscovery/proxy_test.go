@@ -2,24 +2,17 @@ package dockerdiscovery
 
 import (
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 )
 
 func TestDockerProxy(t *testing.T) {
-	socket := filepath.Join(t.TempDir(), "engine")
-	ln, err := net.Listen("unix", socket)
-	if err != nil {
-		t.Fatal(err)
-	}
 	id := "sha256:" + strings.Repeat("a", 64)
 	var calls atomic.Int32
-	engine := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	engine := serveSocket(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		if r.Method != "GET" || r.Header.Get("Cookie") != "" {
 			t.Error("request forwarding")
@@ -34,9 +27,8 @@ func TestDockerProxy(t *testing.T) {
 		default:
 			t.Error("unexpected upstream")
 		}
-	})}
-	go engine.Serve(ln)
-	defer engine.Close()
+	}))
+	socket := engine.Addr
 	p := Proxy(socket)
 	call := func(method, path string, status int) string {
 		req := httptest.NewRequest(method, path, nil)

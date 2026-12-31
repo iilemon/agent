@@ -87,13 +87,13 @@ func TestControlAutomaticProject(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("NDM_COMPOSE_ROOT", "")
 	os.Unsetenv("NDM_COMPOSE_ROOT")
-	root := filepath.Join(home, "projects")
-	dir := filepath.Join(root, "sample")
+	root := filepath.Join(home, "deploy here")
+	dir := filepath.Join(root, "nested", "custom app")
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(dir, "compose.yaml")
-	const spec = "services:\n  worker:\n    image: lab:local\n    command: [sleep, \"10\"]\n    network_mode: none\n    restart: \"no\"\n"
+	path := filepath.Join(dir, "app stack.yml")
+	const spec = "services:\n  worker:\n    image: lab:local\n    command: [sleep, \"10\"]\n    network_mode: none\n    restart: \"no\" # keep\n  other:\n    image: ${IMAGE}\n"
 	if err := os.WriteFile(path, []byte(spec), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +102,7 @@ func TestControlAutomaticProject(t *testing.T) {
 		mode string
 		want bool
 	}{
-		{"auto", true}, {"explicit", true}, {"unclean-root", false}, {"wrong-root", false}, {"disabled", false},
+		{"auto", true}, {"lifecycle", true}, {"missing", false}, {"explicit", true}, {"unclean-root", false}, {"wrong-root", false}, {"disabled", false},
 		{"relative-root", false}, {"project-alias", false}, {"wrong-file", false}, {"forged", false},
 		{"name", false}, {"duplicate", false}, {"command", false}, {"live-policy", false}, {"hash", false},
 		{"image-id", false}, {"tag", false}, {"different-service", false}, {"bad-ancestor", false},
@@ -120,12 +120,17 @@ func TestControlAutomaticProject(t *testing.T) {
 			row := map[string]any{"Id": op.ID, "Names": []string{info.Name}, "ImageID": info.Image, "Labels": labels}
 			rows := []map[string]any{row}
 			switch tc.mode {
+			case "lifecycle":
+				op.Action, op.Value = "stop", ""
+			case "missing":
+				op.Action, op.Value = "stop", ""
+				delete(labels, p+"project.config_files")
 			case "explicit":
 				t.Setenv("NDM_COMPOSE_ROOT", root)
 			case "unclean-root":
 				t.Setenv("NDM_COMPOSE_ROOT", root+"/.")
 			case "wrong-root":
-				t.Setenv("NDM_COMPOSE_ROOT", home)
+				t.Setenv("NDM_COMPOSE_ROOT", root+"-other")
 			case "disabled":
 				t.Setenv("NDM_COMPOSE_ROOT", "")
 			case "relative-root":
@@ -178,10 +183,16 @@ func TestControlAutomaticProject(t *testing.T) {
 			})
 			x := change{DockerOperation: op}
 			if ok := x.prepare(engine{&http.Client{Transport: h}, t.Context(), func() bool { return true }}); ok != tc.want {
-				t.Fatalf("preview=%v", ok)
+				t.Fatalf("preview=%v reason=%s", ok, x.reason)
 			}
-			if tc.want && (x.file == nil || !strings.Contains(string(x.file.after), "always")) {
-				t.Fatal("no project edit")
+			if tc.want {
+				want := ""
+				if op.Action != "stop" {
+					want = strings.Replace(spec, `"no"`, `"always"`, 1)
+				}
+				if x.file == nil || string(x.file.after) != want {
+					t.Fatal("unexpected project edit")
+				}
 			}
 			if b, err := os.ReadFile(path); err != nil || string(b) != spec {
 				t.Fatal("preview changed file")

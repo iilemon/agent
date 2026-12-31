@@ -14,16 +14,20 @@ import (
 )
 
 func startSocket(t *testing.T, h http.Handler) string {
+	return serveSocket(t, h).Addr
+}
+
+func serveSocket(t *testing.T, h http.Handler) *http.Server {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "sock")
 	l, err := net.Listen("unix", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &http.Server{Handler: h}
+	s := &http.Server{Addr: path, Handler: h}
 	go s.Serve(l)
 	t.Cleanup(func() { s.Close() })
-	return path
+	return s
 }
 
 func startDoc(id string, stamp int64) string {

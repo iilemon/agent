@@ -71,24 +71,35 @@ requests. Old plans are not reusable. Do not interrupt recovery to switch versio
 
 ### Compose files
 
-Only a requested edit examines a project. Automatic candidates are
-`<project>/compose.yaml` under `$HOME/projects`, `$HOME/compose`,
-`/srv/compose` or `/opt/compose`. An explicit `NDM_COMPOSE_ROOT` replaces
-these choices with one absolute directory. An empty value disables file edits.
+Inventory uses the Compose labels only as a flag. No scans, project reads
+or extra periodic inspections. On an authorized request the agent checks
+project.config_files and project.working_dir against the project, service,
+unique container, local image and live settings at preview and confirmation.
+The project name can differ from the directory. A single absolute .yaml or
+.yml file in its working directory can be nested and contain spaces.
+NDM_COMPOSE_ROOT optionally confines it to one absolute subtree. Empty
+disables Compose control. Multiple files, commas, missing or inconsistent
+metadata and unverifiable projects stay read-only, including lifecycle actions.
 
-Both modes require trusted parents and agent ownership of the root, project
-directory and file. Neither directory may be group- or world-writable. The
-single regular file must be mode 0600, unlinked elsewhere, at most 64 KiB
-and free of symlinks. The standard `<project>-<service>-1` name and Compose
-metadata must agree with a unique engine list entry, immutable local image,
-command, network, limits, bindings and policy at preview and confirmation.
-An unsupported project or inconsistent evidence refuses that edit.
+Use a trusted local Linux engine and trusted project authors. Labels are
+not authenticated provenance. Restrict the root when engine users can set
+labels. Use the read-only proxy for untrusted engines. Ancestors must be
+agent- or root-owned without shared writes (root sticky ancestors excepted).
+The agent must own the directory and single-link regular file (0600, 0640
+or 0644, up to 64 KiB). No symlinks, ACLs or extended attributes. Requires
+openat2 and a supported local filesystem (ext4, XFS, tmpfs, overlay, Btrfs,
+F2FS). Atomic replacement preserves uid, gid and mode, not timestamps.
 
-Use a local filesystem supporting directory flock and atomic same-directory
-rename. Exclude concurrent writers. Advisory locks cannot prevent an external
-tool ignoring the lock from overwriting a file. YAML may be reformatted.
-The agent never runs Compose or updates a stack. File changes and the engine
-are not an atomic transaction. No persistent backup or crash journal is made.
+Only the requested scalar is patched. Comments, unrelated services and
+opaque values such as environment references remain untouched. Variables in
+required fields, inherited settings, multiple documents and unsupported
+networks or mounts fail closed. No .env evaluation or stack operations.
+A later Compose reconciliation can recreate the container. The agent does
+not forge new config hashes. Lifecycle requests leave the file unchanged.
+
+Exclude concurrent writers. Advisory directory locks cannot stop external
+writers that ignore them. The engine and file cannot commit atomically.
+There is no persistent backup or crash journal.
 
 ### Verification and recovery
 

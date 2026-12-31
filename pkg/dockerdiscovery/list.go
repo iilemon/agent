@@ -111,6 +111,8 @@ func decode(body io.Reader) ([]Container, error) {
 		Labels  struct {
 			Project string `json:"com.docker.compose.project"`
 			Service string `json:"com.docker.compose.service"`
+			Files   string `json:"com.docker.compose.project.config_files"`
+			Dir     string `json:"com.docker.compose.project.working_dir"`
 		}
 		Names      []string
 		Ports      json.RawMessage
@@ -130,7 +132,7 @@ func decode(body io.Reader) ([]Container, error) {
 			return nil, errUnavailable
 		}
 		ids[row.ID], names[name] = true, true
-		c := Container{Compose: row.Compose || row.Labels.Project != "" || row.Labels.Service != "", Mode: mode(row.HostConfig.NetworkMode), Ports: bindings(row.Ports), ID: row.ID, Name: name, Image: row.Image, State: row.State}
+		c := Container{Compose: row.Compose || row.Labels.Project != "" || row.Labels.Service != "" || row.Labels.Files != "" || row.Labels.Dir != "", Mode: mode(row.HostConfig.NetworkMode), Ports: bindings(row.Ports), ID: row.ID, Name: name, Image: row.Image, State: row.State}
 		if row.Created > 0 && row.Created <= 253402300799 {
 			c.Created = row.Created
 		}

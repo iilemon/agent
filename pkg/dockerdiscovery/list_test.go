@@ -3,32 +3,23 @@ package dockerdiscovery
 import (
 	"context"
 	"encoding/json"
-	"net"
 	"net/http"
-	"path/filepath"
 	"strings"
 	"testing"
 )
 
-const row = `{"Id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","Names":["/api"],"Image":"repo/api:v1","State":"running","Status":"Up 3 seconds (healthy)","Labels":{"key":"PRIVATE"},"Command":"PRIVATE","Mounts":[{"Source":"PRIVATE"}],"Ports":[{"PublicPort":12345}]}`
+const row = `{"Id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","Names":["/api"],"Image":"repo/api:v1","State":"running","Status":"Up 3 seconds (healthy)","Labels":{"com.docker.compose.project.config_files":"/PRIVATE/config.yaml"},"Command":"PRIVATE","Mounts":[{"Source":"PRIVATE"}],"Ports":[{"PublicPort":12345}]}`
 
 func TestDockerList(t *testing.T) {
-	socket := filepath.Join(t.TempDir(), "mock.sock")
-	ln, err := net.Listen("unix", socket)
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	socket := startSocket(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" || r.RequestURI != "/containers/json?all=1" {
 			t.Error("unexpected request")
 		}
 		_, _ = w.Write([]byte("[" + row + "]"))
-	})}
-	go server.Serve(ln)
-	defer server.Close()
+	}))
 	rows, err := List(t.Context(), socket)
 	data, _ := json.Marshal(rows)
-	if err != nil || len(rows) != 1 || rows[0].Name != "api" || rows[0].Health != "healthy" || strings.Contains(string(data), "PRIVATE") || strings.Contains(string(data), "12345") {
+	if err != nil || len(rows) != 1 || !rows[0].Compose || rows[0].Name != "api" || rows[0].Health != "healthy" || strings.Contains(string(data), "PRIVATE") || strings.Contains(string(data), "12345") {
 		t.Fatalf("unexpected list %s %v", data, err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -50,19 +41,12 @@ func TestDockerRejectUnsafeResponses(t *testing.T) {
 }
 
 func TestDockerRedirect(t *testing.T) {
-	socket := filepath.Join(t.TempDir(), "mock.sock")
-	ln, err := net.Listen("unix", socket)
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	socket := startSocket(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/containers/json" {
 			t.Error("followed redirect")
 		}
 		http.Redirect(w, r, "/images/json", 302)
-	})}
-	go server.Serve(ln)
-	defer server.Close()
+	}))
 	if _, err := List(t.Context(), socket); err == nil {
 		t.Fatal("accepted redirect")
 	}

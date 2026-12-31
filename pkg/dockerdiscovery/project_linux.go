@@ -2,122 +2,48 @@ package dockerdiscovery
 
 import (
 	"bytes"
-	"encoding/json"
-	"gopkg.in/yaml.v3"
+	"crypto/rand"
 	"io"
 	"os"
 	"path/filepath"
-	"reflect"
 	"regexp"
-	"strconv"
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
-// Project names are not paths. Labels alone never designate a writable file.
 var projectName = regexp.MustCompile("^[a-z0-9][a-z0-9_-]*$")
 
-type projectSpec struct {
-	Services map[string]*serviceSpec `yaml:"services"`
-}
-type serviceSpec struct {
-	Image    string   `yaml:"image"`
-	Command  []string `yaml:"command,omitempty"`
-	Network  string   `yaml:"network_mode"`
-	ReadOnly bool     `yaml:"read_only,omitempty"`
-	Policy   string   `yaml:"restart,omitempty"`
-	CPUs     string   `yaml:"cpus,omitempty"`
-	Memory   string   `yaml:"mem_limit,omitempty"`
-	Ports    []string `yaml:"ports,omitempty"`
-}
-
-func trusted(path string, dir bool) bool {
-	fi, err := os.Lstat(path)
-	if err != nil || fi.IsDir() != dir || fi.Mode()&0022 != 0 || !dir && (!fi.Mode().IsRegular() || fi.Size() > 65536) {
-		return false
-	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	return ok && int(st.Uid) == os.Geteuid() && (dir || st.Nlink == 1 && fi.Mode().Perm() == 0600)
-}
-
-// Derive the candidate roots locally. An explicit root replaces the list,
-// never the ownership, identity, schema or live engine checks.
-func projectRoot(root string) bool {
-	if !filepath.IsAbs(root) || root == "/" || filepath.Clean(root) != root {
-		return false
-	}
-	if explicit, set := os.LookupEnv("NDM_COMPOSE_ROOT"); set {
-		return explicit == root
-	}
-	home, _ := os.UserHomeDir()
-	return root == "/srv/compose" || root == "/opt/compose" ||
-		filepath.IsAbs(home) && home != "/" && (root == filepath.Join(home, "projects") || root == filepath.Join(home, "compose"))
-}
-
-func safePath(path string) bool {
-	dir := filepath.Dir(path)
-	root := filepath.Dir(dir)
-	if filepath.Base(path) != "compose.yaml" || !projectName.MatchString(filepath.Base(dir)) || filepath.Clean(path) != path || !projectRoot(root) {
-		return false
-	}
-	// Reject symlinks and replaceable parents, including above the chosen
-	// root. A root-owned sticky temporary ancestor protects private children.
-	for parent := filepath.Dir(root); parent != "/"; parent = filepath.Dir(parent) {
-		info, err := os.Lstat(parent)
-		if err != nil || !info.IsDir() {
-			return false
-		}
-		uid := int(info.Sys().(*syscall.Stat_t).Uid)
-		if uid != 0 && uid != os.Geteuid() || info.Mode()&0022 != 0 && (uid != 0 || info.Mode()&os.ModeSticky == 0) {
-			return false
-		}
-	}
-	return trusted(root, true) && trusted(dir, true) && trusted(path, false)
-}
 func (x *change) project(e engine) bool {
-	labels := x.info.Config.Labels
 	const p = "com.docker.compose."
+	labels := x.info.Config.Labels
 	name, service := labels[p+"project"], labels[p+"service"]
-	if !projectName.MatchString(name) || !projectName.MatchString(service) || labels[p+"container-number"] != "1" || labels[p+"oneoff"] != "False" && labels[p+"oneoff"] != "false" || !validID(labels[p+"config-hash"]) {
+	path, dir := labels[p+"project.config_files"], labels[p+"project.working_dir"]
+	x.reason = "compose_labels"
+	if !projectName.MatchString(name) || !namePattern.MatchString(service) || labels[p+"container-number"] != "1" ||
+		!strings.EqualFold(labels[p+"oneoff"], "false") || !validID(labels[p+"config-hash"]) || path == "" || dir == "" {
 		return false
 	}
-	dir := labels[p+"project.working_dir"]
-	path := filepath.Join(dir, "compose.yaml")
-	if dir != filepath.Dir(path) || filepath.Base(dir) != name || labels[p+"project.config_files"] != path || x.Name != name+"-"+service+"-1" {
+	// Compose joins paths with commas. A literal comma is ambiguous too.
+	if strings.Contains(path, ",") {
+		x.reason = "compose_multiple"
 		return false
 	}
-	file := openProject(path)
-	if file == nil {
+	if dir != filepath.Dir(path) || !localProjectPath(path) {
+		x.reason = "compose_path"
 		return false
 	}
-	data := file.before
-	if bytes.ContainsAny(data, "$&*!#|>") || bytes.Contains(data, []byte("---")) || bytes.Contains(data, []byte("...")) {
-		return false
-	}
-	var cfg projectSpec
-	dec := yaml.NewDecoder(bytes.NewReader(data))
-	dec.KnownFields(true)
-	if dec.Decode(&cfg) != nil || len(cfg.Services) > 64 {
-		return false
-	}
-	v := cfg.Services[service]
-	h := x.info.HostConfig
-	if v == nil || v.Image == "" || !imagePattern.MatchString(v.Image) || !reflect.DeepEqual(v.Command, x.info.Config.Cmd) || v.ReadOnly != h.ReadonlyRootfs || v.Network != h.NetworkMode || v.Network != "none" && v.Network != "bridge" || len(h.Mounts)+len(x.info.Mounts) > 0 {
-		return false
-	}
-	// Look up a local immutable image ID only. No pull, build or CLI invocation.
+	// Before touching disk, cross-check the unique service and immutable
+	// local image. Never invoke Compose or resolve a tag over the network.
+	x.reason = "compose_mismatch"
 	var image struct {
 		ID                    string
 		RepoTags, RepoDigests []string
+		Config                struct{ Cmd, Entrypoint []string }
 	}
-	if !strings.HasPrefix(x.info.Image, "sha256:") || !validID(strings.TrimPrefix(x.info.Image, "sha256:")) || !e.call("GET", "/images/"+x.info.Image+"/json", nil, &image) || image.ID != x.info.Image {
-		return false
-	}
-	same := v.Image == x.info.Image
-	for _, ref := range append(image.RepoTags, image.RepoDigests...) {
-		same = same || v.Image == ref
-	}
-	if !same {
+	if !strings.HasPrefix(x.info.Image, "sha256:") || !validID(strings.TrimPrefix(x.info.Image, "sha256:")) ||
+		!e.call("GET", "/images/"+x.info.Image+"/json", nil, &image) || image.ID != x.info.Image {
 		return false
 	}
 	var rows []struct {
@@ -125,111 +51,110 @@ func (x *change) project(e engine) bool {
 		Names       []string
 		Labels      map[string]string
 	}
-	if !e.call("GET", "/containers/json?all=1", nil, &rows) || rows == nil {
+	if !e.call("GET", "/containers/json?all=1", nil, &rows) {
 		return false
 	}
 	seen := false
 	for _, r := range rows {
-		if r.Labels[p+"project"] == name && r.Labels[p+"service"] == service {
-			if seen || r.ID != x.ID || r.ImageID != x.info.Image || len(r.Names) != 1 || r.Names[0] != "/"+x.Name ||
-				r.Labels[p+"project.working_dir"] != dir || r.Labels[p+"project.config_files"] != path || r.Labels[p+"config-hash"] != labels[p+"config-hash"] {
-				return false
-			}
-			seen = true
+		if r.Labels[p+"project"] != name || r.Labels[p+"service"] != service {
+			continue
 		}
-	}
-	if !seen {
-		return false
-	}
-	restart := v.Policy
-	if restart == "" {
-		restart = "no"
-	}
-	if restart != h.RestartPolicy.Name || h.RestartPolicy.MaximumRetryCount != 0 {
-		return false
-	}
-	cpu, memory := int64(0), int64(0)
-	if v.CPUs != "" {
-		num, err := strconv.ParseFloat(v.CPUs, 64)
-		if err != nil || num <= 0 || num > 64 {
+		if seen || r.ID != x.ID || r.ImageID != x.info.Image || len(r.Names) != 1 || r.Names[0] != "/"+x.Name ||
+			r.Labels[p+"project.working_dir"] != dir || r.Labels[p+"project.config_files"] != path ||
+			r.Labels[p+"config-hash"] != labels[p+"config-hash"] || r.Labels[p+"container-number"] != "1" ||
+			r.Labels[p+"oneoff"] != labels[p+"oneoff"] {
 			return false
 		}
-		cpu = int64(num * 1e9)
+		seen = true
 	}
-	if v.Memory != "" {
-		num, err := strconv.ParseInt(strings.TrimSuffix(v.Memory, "m"), 10, 64)
-		if err != nil || num < 1 || num > 1048576 || !strings.HasSuffix(v.Memory, "m") {
-			return false
-		}
-		memory = num * 1048576
-	}
-	if cpu != h.NanoCpus || memory != h.Memory || len(v.Ports) != len(h.PortBindings) || len(v.Ports) > 1 {
+	if !seen || !e.allowed() || e.ctx.Err() != nil {
 		return false
 	}
-	for k, b := range h.PortBindings {
-		if len(b) != 1 || b[0].HostIp != "127.0.0.1" || v.Ports[0] != "127.0.0.1:"+b[0].HostPort+":"+k {
-			return false
-		}
-	}
-	switch x.Action {
-	case "port":
-		v.Ports[0] = "127.0.0.1:" + x.after + ":" + x.key
-	case "policy":
-		v.Policy = x.after
-	case "memory":
-		v.Memory = x.after + "m"
-	case "cpu":
-		n, _ := strconv.Atoi(x.after)
-		v.CPUs = strconv.FormatFloat(float64(n)/1000, 'f', -1, 64)
-	default:
+	file := openProject(path)
+	if file == nil {
+		x.reason = "compose_path"
 		return false
 	}
-	next, err := yaml.Marshal(cfg)
-	if err != nil || len(next) > 65536 {
+	if !x.editProject(file, service, append(image.RepoTags, image.RepoDigests...), image.Config.Cmd, image.Config.Entrypoint) {
 		return false
 	}
-	var check projectSpec
-	if yaml.Unmarshal(next, &check) != nil || !reflect.DeepEqual(cfg, check) {
-		return false
-	}
-	// Compare the YAML semantics of every untouched service, including types.
-	var before, after map[string]any
-	if yaml.Unmarshal(data, &before) != nil || yaml.Unmarshal(next, &after) != nil {
-		return false
-	}
-	for _, o := range []map[string]any{before, after} {
-		services, ok := o["services"].(map[string]any)
-		if !ok {
-			return false
-		}
-		target, ok := services[service].(map[string]any)
-		if !ok {
-			return false
-		}
-		delete(target, map[string]string{"cpu": "cpus", "memory": "mem_limit", "policy": "restart", "port": "ports"}[x.Action])
-	}
-	b1, err1 := json.Marshal(before)
-	b2, err2 := json.Marshal(after)
-	if err1 != nil || err2 != nil || !bytes.Equal(b1, b2) {
-		return false
-	}
-	file.after = next
-	x.file = file
+	x.file, x.reason = file, ""
 	return true
 }
 
-// flock coordinates cooperating writers only. Recheck file identity and
-// contents across the preview, confirmation, replacement and recovery.
+func localProjectPath(path string) bool {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path || filepath.Dir(path) == "/" ||
+		strings.ContainsAny(path, "\x00\r\n,") || strings.Contains(path, "\uFFFD") {
+		return false
+	}
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".yaml", ".yml":
+	default:
+		return false
+	}
+	if root, set := os.LookupEnv("NDM_COMPOSE_ROOT"); set {
+		return filepath.IsAbs(root) && root != "/" && filepath.Clean(root) == root && strings.HasPrefix(path, root+"/")
+	}
+	return true
+}
+
+// Walk from / without following links, even if an ancestor changes between
+// checks. Only root-owned sticky ancestors may be shared (e.g. /tmp).
+func projectDir(path string) *os.File {
+	if !localProjectPath(path) {
+		return nil
+	}
+	const flags = unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
+	fd, err := unix.Open("/", flags|unix.O_PATH, 0)
+	if err != nil {
+		return nil
+	}
+	parts := strings.Split(filepath.Dir(path)[1:], "/")
+	for i, part := range parts {
+		leaf := i == len(parts)-1
+		mode := unix.O_PATH
+		if leaf {
+			mode = unix.O_RDONLY
+		}
+		next, err := unix.Openat(fd, part, flags|mode, 0)
+		unix.Close(fd)
+		if err != nil {
+			return nil
+		}
+		fd = next
+		var st unix.Stat_t
+		if unix.Fstat(fd, &st) != nil || leaf && st.Mode&0700 != 0700 || int(st.Uid) != os.Geteuid() && (leaf || st.Uid != 0) ||
+			st.Mode&0022 != 0 && (leaf || st.Uid != 0 || st.Mode&unix.S_ISVTX == 0) {
+			unix.Close(fd)
+			return nil
+		}
+	}
+	// Network and pseudo-filesystems do not establish a local source.
+	var fs unix.Statfs_t
+	if unix.Fstatfs(fd, &fs) == nil && fs.Flags&unix.ST_RDONLY == 0 {
+		switch uint32(fs.Type) {
+		case unix.EXT4_SUPER_MAGIC, unix.XFS_SUPER_MAGIC, unix.TMPFS_MAGIC, unix.OVERLAYFS_SUPER_MAGIC, unix.BTRFS_SUPER_MAGIC, unix.F2FS_SUPER_MAGIC:
+			return os.NewFile(uintptr(fd), filepath.Dir(path))
+		}
+	}
+	unix.Close(fd)
+	return nil
+}
+
+func sameProjectSource(a, b os.FileInfo) bool {
+	return os.SameFile(a, b) && a.Mode() == b.Mode() && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime()) &&
+		a.Sys().(*syscall.Stat_t).Ctim == b.Sys().(*syscall.Stat_t).Ctim
+}
+
+// Atomic replacement cannot silently discard ACLs, security labels or
+// other extended attributes. Unknown attribute support is not permission.
+func plainFile(fd int) bool {
+	n, err := unix.Flistxattr(fd, nil)
+	return err == unix.ENOTSUP || err == nil && n == 0
+}
+
 func openProject(path string) *projectFile {
-	if !safePath(path) {
-		return nil
-	}
 	f := &projectFile{path: path}
-	f.directory, _ = os.Lstat(filepath.Dir(path))
-	f.source, _ = os.Lstat(path)
-	if f.directory == nil || f.source == nil {
-		return nil
-	}
 	f.before = f.read()
 	if f.before == nil {
 		return nil
@@ -238,30 +163,49 @@ func openProject(path string) *projectFile {
 }
 
 func (f *projectFile) read() []byte {
-	if !safePath(f.path) {
+	dir := projectDir(f.path)
+	if dir == nil {
 		return nil
 	}
-	dir, err := os.Lstat(filepath.Dir(f.path))
-	if err != nil || !os.SameFile(dir, f.directory) {
+	defer dir.Close()
+	parent, err := dir.Stat()
+	if err != nil || f.directory != nil && !os.SameFile(parent, f.directory) {
 		return nil
 	}
-	in, err := os.OpenFile(f.path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	base := filepath.Base(f.path)
+	var st unix.Stat_t
+	if unix.Fstatat(int(dir.Fd()), base, &st, unix.AT_SYMLINK_NOFOLLOW) != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return nil
+	}
+	// A single-file bind mount cannot be replaced by renaming a sibling.
+	// NO_XDEV detects it even when both mount points use the same device.
+	fd, err := unix.Openat2(int(dir.Fd()), base, &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_NOCTTY,
+		Resolve: unix.RESOLVE_NO_XDEV,
+	})
 	if err != nil {
 		return nil
 	}
+	in := os.NewFile(uintptr(fd), base)
 	defer in.Close()
 	info, err := in.Stat()
-	if err != nil || !os.SameFile(info, f.source) || !info.Mode().IsRegular() || info.Size() > 65536 {
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&^0044 != 0600 || info.Size() > 65536 ||
+		f.source != nil && !sameProjectSource(f.source, info) {
+		return nil
+	}
+	src := info.Sys().(*syscall.Stat_t)
+	if src.Dev != st.Dev || src.Ino != st.Ino || int(src.Uid) != os.Geteuid() || src.Nlink != 1 || !plainFile(fd) {
 		return nil
 	}
 	data, err := io.ReadAll(io.LimitReader(in, 65537))
-	if err != nil || len(data) > 65536 || int64(len(data)) != info.Size() {
+	if err != nil || int64(len(data)) != info.Size() {
 		return nil
 	}
 	current, err := os.Lstat(f.path)
-	if err != nil || !os.SameFile(info, current) || !current.ModTime().Equal(info.ModTime()) || !safePath(f.path) {
+	if err != nil || !sameProjectSource(info, current) {
 		return nil
 	}
+	f.directory, f.source = parent, info
 	return data
 }
 
@@ -277,6 +221,8 @@ func (f *projectFile) release() {
 	}
 }
 
+// flock coordinates cooperating writers only. Re-check the original again
+// just before committing, with both names relative to the locked directory.
 func (f *projectFile) swap(undo bool) bool {
 	old, next := f.before, f.after
 	if undo {
@@ -285,37 +231,40 @@ func (f *projectFile) swap(undo bool) bool {
 		}
 		old, next = next, old
 	} else {
-		if f.lock != nil || !f.matches(old) {
+		if f.lock != nil {
 			return false
 		}
-		dir, err := os.OpenFile(filepath.Dir(f.path), os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
-		if err != nil {
+		dir := projectDir(f.path)
+		if dir == nil {
 			return false
 		}
 		fi, err := dir.Stat()
-		if err != nil || !os.SameFile(fi, f.directory) || syscall.Flock(int(dir.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		if err != nil || !os.SameFile(fi, f.directory) || unix.Flock(int(dir.Fd()), unix.LOCK_EX|unix.LOCK_NB) != nil {
 			dir.Close()
 			return false
 		}
 		f.lock = dir
 	}
-	if !f.matches(old) || len(next) > 65536 {
+	if len(next) == 0 || len(next) > 65536 || !f.matches(old) {
 		return false
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(f.path), ".ndm-*")
+	dirfd, name := int(f.lock.Fd()), ".ndm-"+rand.Text()
+	fd, err := unix.Openat(dirfd, name, unix.O_WRONLY|unix.O_CLOEXEC|unix.O_CREAT|unix.O_EXCL, 0600)
 	if err != nil {
 		return false
 	}
-	defer os.Remove(tmp.Name())
-	_, err = tmp.Write(next)
-	synced := tmp.Sync()
-	info, statErr := tmp.Stat()
-	if tmp.Close() != nil || err != nil || synced != nil || statErr != nil || !f.matches(old) {
+	tmp := os.NewFile(uintptr(fd), name)
+	defer tmp.Close()
+	defer unix.Unlinkat(dirfd, name, 0)
+	src := f.source.Sys().(*syscall.Stat_t)
+	if _, err := tmp.Write(next); err != nil || tmp.Chown(-1, int(src.Gid)) != nil || tmp.Chmod(f.source.Mode().Perm()) != nil ||
+		!plainFile(fd) || tmp.Sync() != nil || !f.matches(old) || unix.Renameat(dirfd, name, dirfd, filepath.Base(f.path)) != nil {
 		return false
 	}
-	if os.Rename(tmp.Name(), f.path) != nil {
-		return false
+	// Rename updates ctime. Keep the descriptor identity even if the path
+	// changes before the caller's mandatory post-commit verification.
+	if info, err := tmp.Stat(); err == nil {
+		f.source = info
 	}
-	f.source = info
 	return true
 }
