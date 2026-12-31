@@ -9,8 +9,7 @@ import (
 	"google.golang.org/grpc/metadata"
 )
 
-const dockerCapability = "nezha-docker-discovery"
-const dockerDeltaCapability = "nezha-docker-delta"
+const dockerCapability = "nezha-docker"
 const dockerReportV2 = 0x444f4302
 
 const defaultDockerSocket = "/var/run/docker.sock"
@@ -41,12 +40,12 @@ func discoverySocket() string {
 
 func discoveryOffer(ctx context.Context, socket string) context.Context {
 	if filepath.IsAbs(socket) {
-		return metadata.AppendToOutgoingContext(ctx, dockerCapability, "1", dockerDeltaCapability, "2", "nezha-docker-keys", "1")
+		return metadata.AppendToOutgoingContext(ctx, dockerCapability, "1")
 	}
 	return ctx
 }
 
 func discoveryAccepted(header metadata.MD, socket string) bool {
-	has := func(k, v string) bool { values := header.Get(k); return len(values) == 1 && values[0] == v }
-	return filepath.IsAbs(socket) && has(dockerCapability, "1") && has(dockerDeltaCapability, "2") && has("nezha-docker-keys", "1")
+	v := header.Get(dockerCapability)
+	return filepath.IsAbs(socket) && len(v) == 1 && v[0] == "1"
 }

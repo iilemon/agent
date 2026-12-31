@@ -16,7 +16,7 @@ func TestDockerNegotiation(t *testing.T) {
 		{"", "1", false}, {"tcp://example:2375", "1", false}, {"relative", "1", false},
 		{socket, "", false}, {socket, "2", false}, {socket, "1", true},
 	} {
-		if discoveryAccepted(metadata.Pairs(dockerCapability, tc.version, dockerDeltaCapability, "2", "nezha-docker-keys", "1"), tc.socket) != tc.enabled {
+		if discoveryAccepted(metadata.Pairs(dockerCapability, tc.version), tc.socket) != tc.enabled {
 			t.Fatalf("unexpected decision %+v", tc)
 		}
 	}

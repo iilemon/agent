@@ -51,11 +51,9 @@ func TestDockerStreamPassThrough(t *testing.T) {
 func TestDockerStreamFallback(t *testing.T) {
 	socket := filepath.Join(t.TempDir(), "mock")
 	for _, header := range []metadata.MD{
-		nil, metadata.Pairs(dockerCapability, "1"), metadata.Pairs(dockerDeltaCapability, "2"),
-		metadata.Pairs(dockerCapability, "1", dockerDeltaCapability, "1", "nezha-docker-control", "1"),
-		metadata.Pairs(dockerCapability, "1", dockerCapability, "1", dockerDeltaCapability, "2"),
-		metadata.Pairs(dockerCapability, "1", dockerDeltaCapability, "2", dockerDeltaCapability, "2"),
-		metadata.Pairs(dockerCapability, "3", dockerDeltaCapability, "2"),
+		nil, metadata.Pairs("nezha-docker-control", "1"),
+		metadata.Pairs(dockerCapability, "1", dockerCapability, "1"),
+		metadata.Pairs(dockerCapability, "3"),
 	} {
 		o := dockerOffer{socket: socket, header: header}
 		f := new(dockerStreamStub)
@@ -75,7 +73,7 @@ func TestDockerAutomaticReadAndWriteSeparation(t *testing.T) {
 	publishRuntimeConfig(model.AgentConfig{})
 	t.Setenv("NDM_DOCKER_PROXY", "")
 	t.Setenv("NDM_DOCKER_SOCKET", "/tmp/lab.sock")
-	o := dockerOffer{protected: true, socket: "/tmp/lab.sock", header: metadata.Pairs("nezha-docker-control", "1", dockerCapability, "1", dockerDeltaCapability, "2", "nezha-docker-keys", "1")}
+	o := dockerOffer{protected: true, socket: "/tmp/lab.sock", header: metadata.Pairs("nezha-docker-control", "1", dockerCapability, "1")}
 	check := func(want bool) {
 		t.Helper()
 		md, _ := metadata.FromOutgoingContext(o.context(t.Context()))
@@ -106,11 +104,11 @@ func TestDockerAutomaticReadAndWriteSeparation(t *testing.T) {
 	}
 	o.header.Set("nezha-docker-control", "1")
 	check(true)
-	o.header.Delete(dockerDeltaCapability)
+	o.header.Delete(dockerCapability)
 	if controlEnabled(o) || discoveryAccepted(o.header, o.socket) {
-		t.Fatal("missing delta negotiation")
+		t.Fatal("missing Docker negotiation")
 	}
-	o.header.Set(dockerDeltaCapability, "2")
+	o.header.Set(dockerCapability, "1")
 	o.header.Delete("nezha-docker-control")
 	check(false)
 	o.header.Set("nezha-docker-control", "1")
@@ -127,7 +125,7 @@ func TestDockerAutomaticReadAndWriteSeparation(t *testing.T) {
 		t.Fatal("disabled commands must keep discovery")
 	}
 	t.Setenv("NDM_DOCKER_SOCKET", "tcp://localhost:2375")
-	if discoveryAccepted(metadata.Pairs(dockerCapability, "1", dockerDeltaCapability, "2"), discoverySocket()) {
+	if discoveryAccepted(metadata.Pairs(dockerCapability, "1"), discoverySocket()) {
 		t.Fatal("remote socket")
 	}
 }

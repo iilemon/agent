@@ -11,17 +11,13 @@ import (
 // observation), [] (none) and "limit" (too many to send) are distinct.
 type Ports string
 
-// Only bindings' validated IP literals, port numbers and protocol enums
-// are encoded here. Keep the proxy projection in Engine format.
-var portKeys = strings.NewReplacer(`"IP":`, `"a":`, `"PublicPort":`, `"u":`, `"PrivatePort":`, `"d":`, `"Type":`, `"y":`)
-
-func (p Ports) MarshalJSON() ([]byte, error) { return []byte(portKeys.Replace(string(p))), nil }
+func (p Ports) MarshalJSON() ([]byte, error) { return []byte(p), nil }
 
 type port struct {
-	IP          string `json:",omitempty"`
-	PublicPort  uint16 `json:",omitempty"`
-	PrivatePort uint16
-	Type        string
+	IP          string `json:"a,omitempty"`
+	PublicPort  uint16 `json:"u,omitempty"`
+	PrivatePort uint16 `json:"d"`
+	Type        string `json:"y"`
 }
 
 func bindings(raw json.RawMessage) Ports {
@@ -31,14 +27,19 @@ func bindings(raw json.RawMessage) Ports {
 	if len(raw) > 16<<10 || string(raw) == `"limit"` {
 		return `"limit"`
 	}
-	var ports []port
-	if json.Unmarshal(raw, &ports) != nil || ports == nil {
+	var input []struct {
+		IP                      string
+		PublicPort, PrivatePort uint16
+		Type                    string
+	}
+	if json.Unmarshal(raw, &input) != nil || input == nil {
 		return ""
 	}
-	if len(ports) > 64 {
+	if len(input) > 64 {
 		return `"limit"`
 	}
-	for i, p := range ports {
+	ports := make([]port, len(input))
+	for i, p := range input {
 		if p.PrivatePort == 0 || (p.Type != "tcp" && p.Type != "udp" && p.Type != "sctp") {
 			return ""
 		}
@@ -47,8 +48,9 @@ func bindings(raw json.RawMessage) Ports {
 			if err != nil || addr.Zone() != "" || p.PublicPort == 0 {
 				return ""
 			}
-			ports[i].IP = addr.String()
+			p.IP = addr.String()
 		}
+		ports[i] = port(p)
 	}
 	slices.SortFunc(ports, func(a, b port) int {
 		if a.PrivatePort != b.PrivatePort {
