@@ -22,6 +22,7 @@ type projectFile struct {
 	before, after     []byte
 	source, directory os.FileInfo
 	lock              *os.File
+	readOnly          bool
 }
 
 func (f *projectFile) revision() string {
@@ -39,13 +40,14 @@ func localProjectPath(path string) bool {
 	default:
 		return false
 	}
-	root := os.Getenv("NDM_COMPOSE_ROOT")
-	return filepath.IsAbs(root) && root != "/" && filepath.Clean(root) == root && strings.HasPrefix(path, root+"/")
+	root, set := os.LookupEnv("NDM_COMPOSE_ROOT")
+	return !set || filepath.IsAbs(root) && root != "/" && filepath.Clean(root) == root && strings.HasPrefix(path, root+"/")
 }
 
 // Walk from / without following links, even if an ancestor changes between
 // checks. Only root-owned sticky ancestors may be shared (e.g. /tmp).
-func projectDir(path string) *os.File {
+func (f *projectFile) projectDir() *os.File {
+	path := f.path
 	if !localProjectPath(path) {
 		return nil
 	}
@@ -68,7 +70,8 @@ func projectDir(path string) *os.File {
 		}
 		fd = next
 		var st unix.Stat_t
-		if unix.Fstat(fd, &st) != nil || leaf && st.Mode&0700 != 0700 || int(st.Uid) != os.Geteuid() && (leaf || st.Uid != 0) ||
+		if unix.Fstat(fd, &st) != nil || leaf && (st.Mode&0500 != 0500 || !f.readOnly && st.Mode&0200 == 0) ||
+			int(st.Uid) != os.Geteuid() && (leaf || st.Uid != 0) ||
 			st.Mode&0022 != 0 && (leaf || st.Uid != 0 || st.Mode&unix.S_ISVTX == 0) {
 			unix.Close(fd)
 			return nil
@@ -76,7 +79,7 @@ func projectDir(path string) *os.File {
 	}
 	// Network and pseudo-filesystems do not establish a local source.
 	var fs unix.Statfs_t
-	if unix.Fstatfs(fd, &fs) == nil && fs.Flags&unix.ST_RDONLY == 0 {
+	if unix.Fstatfs(fd, &fs) == nil && (f.readOnly || fs.Flags&unix.ST_RDONLY == 0) {
 		switch uint32(fs.Type) {
 		case unix.EXT4_SUPER_MAGIC, unix.XFS_SUPER_MAGIC, unix.TMPFS_MAGIC, unix.OVERLAYFS_SUPER_MAGIC, unix.BTRFS_SUPER_MAGIC, unix.F2FS_SUPER_MAGIC:
 			return os.NewFile(uintptr(fd), filepath.Dir(path))
@@ -98,8 +101,8 @@ func plainFile(fd int) bool {
 	return err == unix.ENOTSUP || err == nil && n == 0
 }
 
-func openProject(path string) *projectFile {
-	f := &projectFile{path: path}
+func openProject(path string, readOnly bool) *projectFile {
+	f := &projectFile{path: path, readOnly: readOnly}
 	f.before = f.read()
 	if f.before == nil {
 		return nil
@@ -108,7 +111,7 @@ func openProject(path string) *projectFile {
 }
 
 func (f *projectFile) read() []byte {
-	dir := projectDir(f.path)
+	dir := f.projectDir()
 	if dir == nil {
 		return nil
 	}
@@ -134,8 +137,8 @@ func (f *projectFile) read() []byte {
 	in := os.NewFile(uintptr(fd), base)
 	defer in.Close()
 	info, err := in.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode()&^0044 != 0600 || info.Size() > 65536 ||
-		f.source != nil && !sameProjectSource(f.source, info) {
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&^0244 != 0400 || !f.readOnly && info.Mode()&0200 == 0 ||
+		info.Size() > 65536 || f.source != nil && !sameProjectSource(f.source, info) {
 		return nil
 	}
 	src := info.Sys().(*syscall.Stat_t)
@@ -169,6 +172,9 @@ func (f *projectFile) release() {
 // flock coordinates cooperating writers only. Re-check the original again
 // just before committing, with both names relative to the locked directory.
 func (f *projectFile) swap(undo bool) bool {
+	if f.readOnly {
+		return false
+	}
 	old, next := f.before, f.after
 	if undo {
 		if f.lock == nil {
@@ -179,7 +185,7 @@ func (f *projectFile) swap(undo bool) bool {
 		if f.lock != nil {
 			return false
 		}
-		dir := projectDir(f.path)
+		dir := f.projectDir()
 		if dir == nil {
 			return false
 		}

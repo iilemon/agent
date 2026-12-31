@@ -249,7 +249,7 @@ func inWindow(expires int64, now time.Time) bool {
 }
 func (x *change) prepare(e engine) bool {
 	r, raw, ok := e.inspect(x.ID)
-	if !ok || r.Name != "/"+x.Name || r.State.Status != "running" && r.State.Status != "exited" {
+	if !ok || r.Name != "/"+x.Name {
 		return false
 	}
 	for k := range r.Config.Labels {
@@ -257,6 +257,13 @@ func (x *change) prepare(e engine) bool {
 			return false
 		}
 		x.compose = x.compose || strings.HasPrefix(k, "com.docker.compose.")
+	}
+	x.info, x.raw, x.before = r, raw, r.State.Status
+	if x.Action == "compose" {
+		return x.compose && x.project(e)
+	}
+	if x.before != "running" && x.before != "exited" {
+		return false
 	}
 	h := r.HostConfig
 	if r.Config.StopSignal != "" && r.Config.StopSignal != "SIGTERM" && r.Config.StopSignal != "15" {
@@ -271,13 +278,9 @@ func (x *change) prepare(e engine) bool {
 			return false
 		}
 	}
-	x.info, x.raw = r, raw
-	x.before = r.State.Status
 	running := x.before == "running"
 	// Lifecycle actions always use the exact Engine ID, even without a CLI.
 	switch x.Action {
-	case "compose":
-		return x.compose && healthy(r) && x.project(e)
 	case "start":
 		x.after = "running"
 		return !running

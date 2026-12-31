@@ -77,28 +77,36 @@ Discovery sends only a Compose flag. Start, stop, restart and delete use
 the individual Engine ID and never need a project or CLI. A subsequent
 Compose run may recreate a deleted container.
 
-Raw YAML editing is optional. Set `NDM_COMPOSE_ROOT` to an absolute trusted
-project directory (never `/`) and install Docker at `/usr/bin/docker` or
-`/usr/local/bin/docker` with a system Compose plugin. This grants command-
-enabled dashboard administrators access to **all** text in eligible files,
-including secrets. Use only with trusted administrators, engine, project
-authors, plugin, local .env and dependencies. Labels alone cannot prove
-ownership. Never share this root with untrusted users or containers.
+A command-enabled administrator with access to the server can request the
+original YAML, including **all secrets**, without additional configuration.
+Use only with trusted administrators, engine, project authors, plugins, local
+.env and dependencies. Labels alone cannot establish ownership. Optionally
+restrict access to one local tree with `NDM_COMPOSE_ROOT`. If set, this must
+be a clean absolute directory other than `/`. An empty or invalid value denies
+access. The limit applies to the project file. Compose can resolve external
+references and grant host privileges.
 
 * One UTF-8 .yml or .yaml file up to 64 KiB in its labeled working directory.
   Custom `-p` and `-f`, spaces, nested paths and static container names work.
   Ambiguous paths, multiple files, remote sources and links are unsupported.
-* Agent-owned directory and single-link regular file (0600, 0640 or 0644).
+* Agent-owned directory and single-link regular file without shared writes.
+  Reading permits a read-only directory, file or filesystem. Single-file
+  bind mounts remain unsupported. Editing requires a writable directory and
+  file (0600, 0640 or 0644).
   Ancestors must belong to root or the agent, without shared writes except
   root-owned sticky parents. Requires openat2 and a local filesystem such as
   ext4, XFS, tmpfs, overlay, Btrfs or F2FS. No ACLs or extended attributes.
-* One healthy running instance with matching image, name, project and
-  Compose `config --hash`. The CLI has a restricted environment. Projects
-  requiring shell-only variables or other Compose versions may fail checks.
-* The original bytes are served on demand. Preview and confirmation validate
-  the proposed file using `config -q` and compare resolved models in memory.
-  Only one service can change. Keep the image, mounts, dependencies, shared
-  resources and instance count intact. Builds and elevated privileges are
+* Reading requires a unique local project and service instance with matching
+  image and name, even when stopped or unhealthy. A conflicting Compose hash
+  blocks access. If the CLI cannot resolve the hash, the file must identify
+  the service, image and container name without interpolation, and the engine
+  image ID must match the Compose label.
+* Preview and confirmation require a healthy running instance, a matching
+  `config --hash`, Docker at `/usr/bin/docker` or `/usr/local/bin/docker` and a
+  system Compose plugin. The CLI runs in a restricted environment. Validate
+  the proposed file with `config -q` and compare resolved models in memory.
+  Only the target service can change. Keep its name, image, single instance
+  and persistent volume identities for recovery. Builds and providers are
   unsupported. The agent writes the submitted text and runs
   `up -d --no-deps --no-build --pull never -- SERVICE`. This may recreate
   the selected container and discard its writable layer.

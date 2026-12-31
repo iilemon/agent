@@ -22,11 +22,11 @@ func projectFixture(t *testing.T) *projectFile {
 		t.Fatal("create")
 	}
 	t.Setenv("NDM_COMPOSE_ROOT", "")
-	if openProject(path) != nil {
+	if openProject(path, false) != nil {
 		t.Fatal("empty root must disable editing")
 	}
 	t.Setenv("NDM_COMPOSE_ROOT", root)
-	f := openProject(path)
+	f := openProject(path, false)
 	if f == nil {
 		t.Fatal("fixture")
 	}
@@ -42,7 +42,7 @@ func TestControlProjectGuards(t *testing.T) {
 			if !f.swap(false) {
 				t.Fatal("first swap")
 			}
-			g := openProject(f.path)
+			g := openProject(f.path, false)
 			if g == nil {
 				t.Fatal("cannot read current project")
 			}
@@ -80,6 +80,27 @@ func TestControlProjectGuards(t *testing.T) {
 				t.Fatal("overwrote drift")
 			}
 		})
+	}
+}
+
+func TestComposeReadOnlySource(t *testing.T) {
+	f := projectFixture(t)
+	for _, path := range []string{f.path, filepath.Dir(f.path)} {
+		st, err := os.Stat(path)
+		if err != nil || os.Chmod(path, st.Mode()&^0200) != nil {
+			t.Fatal("read-only fixture")
+		}
+		source := openProject(f.path, true)
+		if source == nil || openProject(f.path, false) != nil {
+			t.Fatal("read-only access")
+		}
+		source.after = f.after
+		if source.swap(false) {
+			t.Fatal("read-only replacement")
+		}
+		if err := os.Chmod(path, st.Mode()); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -126,8 +147,13 @@ func TestComposeAdmission(t *testing.T) {
 	rows = rows[:1]
 	t.Setenv("NDM_COMPOSE_ROOT", "/")
 	reject("compose_path")
-	os.Unsetenv("NDM_COMPOSE_ROOT")
-	reject("compose_path")
+	for _, root := range []string{"", "relative", filepath.Dir(f.path) + "2"} {
+		t.Setenv("NDM_COMPOSE_ROOT", root)
+		reject("compose_path")
+	}
+	if os.Unsetenv("NDM_COMPOSE_ROOT") != nil || openProject(f.path, false) == nil {
+		t.Fatal("unset root must allow a local project")
+	}
 	labels[compose+"project.config_files"] += ",override.yml"
 	reject("compose_multiple")
 	delete(labels, compose+"project.config_files")
@@ -141,20 +167,49 @@ func TestComposeAdmission(t *testing.T) {
 	}
 }
 
+func TestComposeLiteralIdentity(t *testing.T) {
+	x := change{DockerOperation: DockerOperation{Name: "demo-db-1"}}
+	x.name, x.service = "demo", "db"
+	x.info.Config.Image = "local:tag"
+	x.info.Image = "sha256:" + strings.Repeat("b", 64)
+	x.info.Config.Labels = map[string]string{compose + "image": x.info.Image}
+	x.file = &projectFile{before: []byte("services: {db: {image: 'local:tag'}}")}
+	if !x.literalService() {
+		t.Fatal("static service")
+	}
+	for _, source := range []string{
+		"credentials: {image: 'local:tag'}",
+		"services: {db: {image: 'other:tag'}}",
+		"services: {db: {image: 'local:tag', container_name: other}}",
+		"services: {db: {image: 'local:tag'}, db: {image: 'other:tag'}}",
+	} {
+		x.file.before = []byte(source)
+		if x.literalService() {
+			t.Fatal("ambiguous or unrelated source")
+		}
+	}
+}
+
 func TestComposeScope(t *testing.T) {
-	var x change
+	x := change{DockerOperation: DockerOperation{YAML: "edit"}}
 	x.name, x.service, x.Name, x.info.Config.Image = "demo", "db", "demo-db-1", "lab:local"
 	const current = `{"name":"demo","services":{"db":{"image":"lab:local","command":["sleep","10"]},"web":{"image":"web"}}}`
 	before := x.projectScope([]byte(current))
 	if before == nil || !reflect.DeepEqual(before, x.projectScope([]byte(strings.Replace(current, "10", "20", 1)))) {
 		t.Fatal("target edit")
 	}
+	for _, field := range []string{
+		`"env_file":["extra.env"]`, `"privileged":true`, `"network_mode":"host"`, `"cap_add":["NET_ADMIN"]`,
+	} {
+		if !reflect.DeepEqual(before, x.projectScope([]byte(strings.Replace(current, `"command"`, field+`,"command"`, 1)))) {
+			t.Fatal("target option blocked", field)
+		}
+	}
 	for _, modified := range []string{
 		strings.Replace(current, `"web"}`, `"other"}`, 1),
 		strings.Replace(current, "lab:local", "other", 1),
-		strings.Replace(current, `"command"`, `"env_file":["extra.env"],"command"`, 1),
-		strings.Replace(current, `"command"`, `"volumes":["test"],"command"`, 1),
-		strings.Replace(current, `"command"`, `"privileged":true,"command"`, 1),
+		strings.Replace(current, `"command"`, `"scale":2,"command"`, 1),
+		strings.Replace(current, `"command"`, `"volumes":[{"type":"volume","target":"/data"}],"command"`, 1),
 		strings.Replace(current, `"command"`, `"container_name":"other","command"`, 1),
 	} {
 		if reflect.DeepEqual(before, x.projectScope([]byte(modified))) {

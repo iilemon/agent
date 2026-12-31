@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"sigs.k8s.io/yaml"
 )
 
 const compose = "com.docker.compose."
@@ -81,30 +83,58 @@ func (x *change) projectScope(out []byte) map[string]any {
 	}
 	services, _ := model["services"].(map[string]any)
 	target, _ := services[x.service].(map[string]any)
-	if target == nil || target["image"] != x.info.Config.Image || target["build"] != nil || target["provider"] != nil || target["scale"] != nil || target["network_mode"] == "host" {
+	if !x.sameService(target) {
 		return nil
 	}
+	if x.YAML == "" {
+		return model
+	}
+	// Keep rollback tied to one instance and the same persistent volumes.
+	// Other service options are the command administrator's responsibility.
+	deploy, _ := target["deploy"].(map[string]any)
+	if target["build"] != nil || target["provider"] != nil || !singleInstance(target["scale"]) ||
+		!singleInstance(deploy["replicas"]) || deploy["mode"] == "global" {
+		return nil
+	}
+	volumes := map[string]any{}
+	mounts, _ := target["volumes"].([]any)
+	for _, m := range mounts {
+		mount, _ := m.(map[string]any)
+		if mount["type"] == "volume" {
+			dst, _ := mount["target"].(string)
+			if dst == "" {
+				return nil
+			}
+			volumes[dst] = mount["source"]
+		}
+	}
+	services[x.service] = volumes
+	return model
+}
+
+func singleInstance(n any) bool {
+	return n == nil || n == json.Number("1")
+}
+
+func (x *change) sameService(target map[string]any) bool {
 	name := target["container_name"]
 	if name == nil {
 		name = x.name + "-" + x.service + "-1"
 	}
-	if name != x.Name {
-		return nil
+	return name == x.Name && x.info.Config.Image != "" && target["image"] == x.info.Config.Image
+}
+
+// Without a working plugin, accept only an unambiguous literal identity.
+// Never interpolate, regenerate YAML or use this fallback for deployment.
+func (x *change) literalService() bool {
+	var doc map[string]any
+	if x.info.Config.Labels[compose+"image"] != x.info.Image || !strings.HasPrefix(x.info.Image, "sha256:") ||
+		!validID(x.info.Image[7:]) || yaml.UnmarshalStrict(x.file.before, &doc) != nil {
+		return false
 	}
-	for _, k := range []string{"privileged", "use_api_socket", "devices", "cap_add", "pid", "post_start", "pre_stop"} {
-		if target[k] != nil {
-			return nil
-		}
-	}
-	// Reject changes to mounts, host privileges, instance count and dependencies.
-	pinned := map[string]any{}
-	for _, k := range []string{"volumes", "volumes_from", "configs", "secrets", "security_opt", "device_cgroup_rules", "userns_mode", "ipc", "uts", "deploy", "depends_on", "links", "profiles", "network_mode", "runtime", "platform", "develop", "models", "gpus", "env_file"} {
-		if v, ok := target[k]; ok {
-			pinned[k] = v
-		}
-	}
-	services[x.service] = pinned
-	return model
+	services, _ := doc["services"].(map[string]any)
+	target, _ := services[x.service].(map[string]any)
+	return x.sameService(target)
 }
 
 // Require a unique Engine object with matching project identity. A second
@@ -160,7 +190,7 @@ func (x *change) project(e engine) bool {
 		return false
 	}
 	x.reason = "compose_path"
-	x.file = openProject(path)
+	x.file = openProject(path, x.YAML == "")
 	if x.file == nil || !utf8.Valid(x.file.before) {
 		return false
 	}
@@ -177,15 +207,25 @@ func (x *change) project(e engine) bool {
 			break
 		}
 	}
-	if x.docker == "" {
-		return false
+	var hash string
+	if x.docker != "" {
+		hash = x.hash(e.ctx, f.before)
 	}
-	hash := x.hash(e.ctx, f.before)
 	if hash == "" {
+		if x.YAML != "" || !x.literalService() {
+			return false
+		}
+	} else if hash != l[compose+"config-hash"] {
+		x.reason = "compose_mismatch"
 		return false
 	}
 	x.reason = "compose_mismatch"
-	if hash != l[compose+"config-hash"] {
+	if x.YAML == "" {
+		x.beforeYAML = f.before
+		return (hash == "" || x.model(e.ctx, f.before) != nil) && f.matches(f.before)
+	}
+	if !healthy(x.info) {
+		x.reason = "compose_unsafe"
 		return false
 	}
 	var image struct {
@@ -200,10 +240,6 @@ func (x *change) project(e engine) bool {
 	before := x.model(e.ctx, f.before)
 	if before == nil {
 		return false
-	}
-	if x.YAML == "" {
-		x.beforeYAML = f.before
-		return f.matches(f.before)
 	}
 	x.reason = "compose_yaml"
 	f.after = []byte(x.YAML)
