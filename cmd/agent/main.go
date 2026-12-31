@@ -324,7 +324,7 @@ func run() {
 		// 要好几秒，算进 RPC 的 10 秒期限里会让第一次上报必然超时并重连。
 		hostInfo := monitor.GetHost(config).PB()
 		timeOutCtx, cancel := context.WithTimeout(session.streamContext, 10*time.Second)
-		extension := dockerOffer{socket: discoverySocket(), local: &localDocker}
+		extension := dockerOffer{protected: protectedControl(connectionConfig), socket: discoverySocket(), local: &localDocker}
 		dashboardBootTimeReceipt, err = extension.report(client, timeOutCtx, hostInfo)
 		if err != nil {
 			printf("上报系统信息失败: %v", err)

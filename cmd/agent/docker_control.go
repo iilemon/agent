@@ -2,19 +2,27 @@ package main
 
 import (
 	"encoding/json"
-	"github.com/nezhahq/agent/pkg/dockerdiscovery"
-	pb "github.com/nezhahq/agent/proto"
+	"net"
 	"os"
 	"runtime"
+
+	"github.com/nezhahq/agent/pkg/dockerdiscovery"
+	pb "github.com/nezhahq/agent/proto"
 )
 
 const controlType = 0x444f4303
+
+// Use the transport snapshot bound to this connection, never a later reload.
+func protectedControl(c connectionConfigTuple) bool {
+	host, _, _ := net.SplitHostPort(c.Server)
+	return !c.InsecureTLS && (c.TLS || net.ParseIP(host).IsLoopback())
+}
 
 func controlEnabled(o dockerOffer) bool {
 	_, proxy := os.LookupEnv("NDM_DOCKER_PROXY")
 	values := o.header.Get("nezha-docker-control")
 	socket, _ := directSocket()
-	return runtime.GOOS == "linux" && !proxy && o.socket == socket &&
+	return o.protected && runtime.GOOS == "linux" && !proxy && o.socket == socket &&
 		discoveryAccepted(o.header, o.socket) &&
 		len(values) == 1 && values[0] == "1" && !loadRuntimeConfig().DisableCommandExecute
 }
@@ -32,8 +40,8 @@ func (d *dockerSession) manage(tasks *requestTaskSession, o dockerOffer, dirty c
 			}
 			// A preview does not change the inventory. Reconcile actual
 			// attempts with the same coalesced hint as a Docker event.
-			var reply dockerdiscovery.DockerReply
-			if json.Unmarshal([]byte(result), &reply) == nil && (reply.Code == "preview" || reply.Code == "refused" || reply.Code == "conflict") {
+			var reply struct{ Code string }
+			if json.Unmarshal([]byte(result), &reply) == nil && (reply.Code == "source" || reply.Code == "preview" || reply.Code == "refused" || reply.Code == "conflict") {
 				continue
 			}
 			select {

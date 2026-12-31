@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nezhahq/agent/model"
+	"github.com/nezhahq/agent/pkg/dockerdiscovery"
 	pb "github.com/nezhahq/agent/proto"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
@@ -13,31 +14,26 @@ import (
 
 // The handshake belongs to this connection only. Never wrap a disabled stream.
 type dockerOffer struct {
-	local  *dockerContinuity
-	socket string
-	header metadata.MD
+	protected bool
+	local     *dockerContinuity
+	socket    string
+	header    metadata.MD
 }
 
 func (o *dockerOffer) report(client pb.NezhaServiceClient, ctx context.Context, host *pb.Host) (*pb.Uint64Receipt, error) {
 	if !filepath.IsAbs(o.socket) {
 		return client.ReportSystemInfo2(ctx, host)
 	}
-	ctx = metadata.AppendToOutgoingContext(ctx, "nezha-docker-keys", "1")
 	return client.ReportSystemInfo2(discoveryOffer(ctx, o.socket), host, grpc.Header(&o.header))
 }
 
 func (o dockerOffer) context(ctx context.Context) context.Context {
-	accepted := discoveryAccepted(o.header, o.socket)
-	if !accepted || !signalsAccepted(o.header) {
+	if !discoveryAccepted(o.header, o.socket) {
 		o.local.close()
-	}
-	if !accepted {
 		return ctx
 	}
 	ctx = discoveryOffer(ctx, o.socket)
-	if o.shortKeys() {
-		ctx = metadata.AppendToOutgoingContext(ctx, "nezha-docker-keys", "1")
-	}
+
 	if controlEnabled(o) {
 		ctx = metadata.AppendToOutgoingContext(ctx, "nezha-docker-control", "1")
 	}
@@ -50,16 +46,12 @@ func (o dockerOffer) bind(s *connectionSession, stream pb.NezhaService_RequestTa
 	if !discoveryAccepted(o.header, o.socket) {
 		return s.bindRequestTask(stream)
 	}
-	alerts := o.header.Get("nezha-docker-alerts")
-	network := o.header.Get("nezha-docker-network")
-	d := &dockerSession{shortKeys: o.shortKeys(), alerts: len(alerts) == 1 && alerts[0] == "1", network: len(network) == 1 && network[0] == "1", signals: signalsAccepted(o.header), compact: compactAccepted(o.header), resync: make(chan struct{}, 1)}
+	d := &dockerSession{resync: make(chan struct{}, 1)}
 	if controlEnabled(o) {
 		d.ops = make(chan string, 1)
 	}
 	tasks := s.bindRequestTask(&dockerStream{stream, d})
 
-	v := o.header.Get("nezha-docker-time-edit")
-	d.timeEdit = d.signals && d.compact && len(v) == 1 && v[0] == "1"
 	local := o.local
 	if local == nil {
 		local = new(dockerContinuity)
@@ -86,7 +78,7 @@ func (s *dockerStream) Recv() (*pb.Task, error) {
 	for {
 		task, err := s.NezhaService_RequestTaskClient.Recv()
 		if err == nil && task.GetType() == controlType && task.GetId() == 0 {
-			if len(task.GetData()) <= 2048 {
+			if len(task.GetData()) <= dockerdiscovery.MaxControl {
 				select {
 				case s.state.ops <- task.GetData():
 				default:
@@ -109,9 +101,4 @@ func (s *dockerStream) Send(r *pb.TaskResult) error {
 		r.Data = s.state.heartbeat(time.Now())
 	}
 	return s.NezhaService_RequestTaskClient.Send(r)
-}
-
-func (o dockerOffer) shortKeys() bool {
-	v := o.header.Get("nezha-docker-keys")
-	return len(v) == 1 && v[0] == "1" && dockerDeltaAccepted(o.header)
 }

@@ -2,309 +2,275 @@ package dockerdiscovery
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
+	"os/exec"
+	"path/filepath"
+	"reflect"
 	"slices"
-	"strconv"
 	"strings"
+	"syscall"
+	"time"
 	"unicode/utf8"
-
-	"gopkg.in/yaml.v3"
 )
 
-// No merge keys, aliases or anchored ancestors on the edited path: changing
-// a single scalar must not change a second service via YAML indirection.
-func projectMap(n *yaml.Node) map[string]*yaml.Node {
-	if n == nil || n.ShortTag() != "!!map" || n.Kind != yaml.MappingNode || n.Anchor != "" {
+const compose = "com.docker.compose."
+
+type projectOperation struct {
+	socket, revision, resolved string
+	beforeYAML                 []byte
+	conflict                   bool
+	file                       *projectFile
+	docker, dir, name, service string
+}
+
+// Never pass a command, a path or environment from a dashboard request.
+// Validate via stdin in the original working directory. Only up uses the
+// installed file, preserving Compose's own config_files label.
+func (p *projectOperation) run(ctx context.Context, input []byte, args ...string) ([]byte, bool) {
+	file := p.file.path
+	if input != nil {
+		file = "-"
+	}
+	fixed := []string{"--host", "unix://" + p.socket, "compose", "--project-directory", p.dir, "-p", p.name, "-f", file}
+	cmd := exec.CommandContext(ctx, p.docker, append(fixed, args...)...)
+	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/nonexistent", "DOCKER_CONFIG=/nonexistent", "COMPOSE_REMOVE_ORPHANS=0", "COMPOSE_MENU=0", "COMPOSE_PROFILES=", "COMPOSE_BAKE=false", "COMPOSE_EXPERIMENTAL_GIT_REMOTE=false", "COMPOSE_EXPERIMENTAL_OCI_REMOTE=false"}
+	cmd.Dir = p.dir
+	cmd.Stdin = bytes.NewReader(input)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = time.Second
+	if input == nil {
+		return nil, cmd.Run() == nil
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil || cmd.Start() != nil {
+		return nil, false
+	}
+	data, err := io.ReadAll(io.LimitReader(out, maxBody+1))
+	out.Close()
+	return data, cmd.Wait() == nil && err == nil && len(data) <= maxBody
+}
+
+func (p *projectOperation) hash(ctx context.Context, data []byte) string {
+	out, ok := p.run(ctx, data, "config", "--hash", p.service)
+	service, hash, _ := strings.Cut(strings.TrimSpace(string(out)), " ")
+	if !ok || service != p.service || !validID(hash) {
+		return ""
+	}
+	return hash
+}
+
+// Compare the CLI's resolved project (including inactive profiles) excluding
+// the selected service. Never install or return the rendered representation.
+func (x *change) model(ctx context.Context, data []byte) map[string]any {
+	out, ok := x.run(ctx, data, "--profile", "*", "config", "--format", "json")
+	if !ok {
 		return nil
 	}
-	m := make(map[string]*yaml.Node)
-	for i := 0; i < len(n.Content); i += 2 {
-		k := n.Content[i]
-		if k.Kind != yaml.ScalarNode || k.ShortTag() != "!!str" || m[k.Value] != nil {
+	return x.projectScope(out)
+}
+
+func (x *change) projectScope(out []byte) map[string]any {
+	var model map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(out))
+	decoder.UseNumber()
+	if decoder.Decode(&model) != nil || model["name"] != x.name {
+		return nil
+	}
+	services, _ := model["services"].(map[string]any)
+	target, _ := services[x.service].(map[string]any)
+	if target == nil || target["image"] != x.info.Config.Image || target["build"] != nil || target["provider"] != nil || target["scale"] != nil || target["network_mode"] == "host" {
+		return nil
+	}
+	name := target["container_name"]
+	if name == nil {
+		name = x.name + "-" + x.service + "-1"
+	}
+	if name != x.Name {
+		return nil
+	}
+	for _, k := range []string{"privileged", "use_api_socket", "devices", "cap_add", "pid", "post_start", "pre_stop"} {
+		if target[k] != nil {
 			return nil
 		}
-		m[k.Value] = n.Content[i+1]
 	}
-	return m
+	// Reject changes to mounts, host privileges, instance count and dependencies.
+	pinned := map[string]any{}
+	for _, k := range []string{"volumes", "volumes_from", "configs", "secrets", "security_opt", "device_cgroup_rules", "userns_mode", "ipc", "uts", "deploy", "depends_on", "links", "profiles", "network_mode", "runtime", "platform", "develop", "models", "gpus", "env_file"} {
+		if v, ok := target[k]; ok {
+			pinned[k] = v
+		}
+	}
+	services[x.service] = pinned
+	return model
 }
 
-func projectDocument(data []byte) map[string]*yaml.Node {
-	var doc, extra yaml.Node
-	d := yaml.NewDecoder(bytes.NewReader(data))
-	if d.Decode(&doc) != nil || len(doc.Content) != 1 || d.Decode(&extra) != io.EOF {
-		return nil
+// Require a unique Engine object with matching project identity. A second
+// instance or a reused project name in another directory is ambiguous.
+func (p *projectOperation) current(e engine) string {
+	var rows []struct {
+		ID     string
+		Labels map[string]string
 	}
-	return projectMap(doc.Content[0])
-}
-
-// Use the YAML coordinates only for an exact source match. No remarshal:
-// comments, interpolations, scalar types and other services stay byte-identical.
-func (f *projectFile) patch(target, old *yaml.Node, field, value, service string) bool {
-	pos := old
-	if pos == nil {
-		if field != "restart" || target.Style&yaml.FlowStyle != 0 {
-			return false
-		}
-		pos = target.Content[0]
+	if !e.call("GET", "/containers/json?all=1", nil, &rows) {
+		return ""
 	}
-	lines := bytes.SplitAfter(f.before, []byte("\n"))
-	if pos.Line < 1 || pos.Line > len(lines) || pos.Column < 1 {
-		return false
-	}
-	line := lines[pos.Line-1]
-	i := 0
-	for col := 1; col < pos.Column && i < len(line); col++ {
-		_, width := utf8.DecodeRune(line[i:])
-		i += width
-	}
-	from, to := "", strconv.Quote(value)
-	if old == nil {
-		if len(bytes.Trim(line[:i], " ")) != 0 {
-			return false
-		}
-		nl := "\n"
-		if bytes.HasSuffix(line, []byte("\r\n")) {
-			nl = "\r\n"
-		}
-		to = field + ": " + to + nl + string(line[:i])
-	} else {
-		from = old.Value
-		switch old.Style {
-		case yaml.SingleQuotedStyle:
-			from = "'" + from + "'"
-		case yaml.DoubleQuotedStyle:
-			from = strconv.Quote(from)
-		case 0:
-		default:
-			return false
-		}
-		if from == "" || !bytes.HasPrefix(line[i:], []byte(from)) {
-			return false
-		}
-	}
-	lines[pos.Line-1] = []byte(string(line[:i]) + to + string(line[i+len(from):]))
-	next := bytes.Join(lines, nil)
-	if len(next) > 65536 {
-		return false
-	}
-	check := projectMap(projectMap(projectDocument(next)["services"])[service])[field]
-	if field == "ports" && check != nil && len(check.Content) == 1 {
-		check = check.Content[0]
-	}
-	if check == nil || check.Kind != yaml.ScalarNode || check.Value != value || check.ShortTag() != "!!str" {
-		return false
-	}
-	f.after = next
-	return true
-}
-
-func projectArgs(n *yaml.Node, defaults, actual []string) bool {
-	if n == nil {
-		return slices.Equal(defaults, actual)
-	}
-	if n.Kind == yaml.ScalarNode && n.ShortTag() == "!!str" && !strings.ContainsAny(n.Value, "'\"\\") {
-		return slices.Equal(strings.Fields(n.Value), actual)
-	}
-	var args []string
-	return n.Kind == yaml.SequenceNode && n.Decode(&args) == nil && slices.Equal(args, actual)
-}
-
-func projectMemory(s string) int64 {
-	if s == "" {
-		return 0
-	}
-	s = strings.TrimSuffix(strings.ToLower(s), "b")
-	if s == "" {
-		return -1
-	}
-	scale := int64(1)
-	if i := strings.Index("kmg", s[len(s)-1:]); i >= 0 {
-		scale <<= 10 * (i + 1)
-		s = s[:len(s)-1]
-	}
-	n, err := strconv.ParseInt(s, 10, 64)
-	if err != nil || n < 1 || n > (1<<40)/scale {
-		return -1
-	}
-	return n * scale
-}
-
-// Short syntax for project-scoped named volumes only. A bind or anonymous
-// volume cannot be inferred from a matching destination alone.
-func (x *change) projectVolumes(project string, definitions *yaml.Node, specs []string) bool {
-	// Compose also encodes named volumes as Binds. Require an exact
-	// named-volume match in both requested and resolved mounts.
-	binds := x.info.HostConfig.Binds
-	if len(specs) != len(x.info.Mounts) || len(x.info.HostConfig.Mounts) != 0 || len(binds) != len(specs) {
-		return false
-	}
-	vols := projectMap(definitions)
-	expected := make(map[string]string)
-	for _, spec := range specs {
-		src, dst, ok := strings.Cut(spec, ":")
-		def := vols[src]
-		if !ok || !namePattern.MatchString(src) || def == nil || !(def.Kind == yaml.ScalarNode && def.ShortTag() == "!!null" || def.Kind == yaml.MappingNode && len(def.Content) == 0) {
-			return false
-		}
-		expected[strings.TrimSuffix(dst, ":rw")] = project + "_" + src
-	}
-	for _, raw := range x.info.Mounts {
-		var m struct {
-			Type, Name, Destination string
-			RW                      bool
-		}
-		if json.Unmarshal(raw, &m) != nil || m.Type != "volume" || m.Name == "" {
-			return false
-		}
-		key, mode := m.Destination, ":rw"
-		if !m.RW {
-			key, mode = key+":ro", ":ro"
-		}
-		if expected[key] != m.Name || !slices.Contains(binds, m.Name+":"+m.Destination+mode) {
-			return false
-		}
-		delete(expected, key)
-	}
-	return true
-}
-
-func (x *change) editProject(file *projectFile, service string, refs, cmd, entrypoint []string) bool {
-	x.reason = "compose_yaml"
-	root := projectDocument(file.before)
-	services := projectMap(root["services"])
-	target := services[service]
-	fields := projectMap(target)
-	if fields == nil || len(services) > 64 {
-		return false
-	}
-	for k := range root {
-		switch k {
-		case "name", "version", "services", "volumes", "networks", "configs", "secrets":
-		default:
-			if !strings.HasPrefix(k, "x-") {
-				return false
-			}
-		}
-	}
-	// A neighbouring service could inherit the changed value via extends.
-	for _, other := range services {
-		if m := projectMap(other); m == nil || m["extends"] != nil {
-			return false
-		}
-	}
-	for k, n := range fields {
-		switch k {
-		case "environment", "labels", "depends_on", "healthcheck", "logging", "profiles":
-			// Opaque, never evaluated or used to construct an engine request.
+	id := ""
+	for _, r := range rows {
+		l := r.Labels
+		if l[compose+"project"] != p.name {
 			continue
-		case "image", "container_name", "command", "entrypoint", "network_mode", "read_only", "restart", "cpus", "mem_limit", "ports", "volumes":
-		default:
-			if strings.HasPrefix(k, "x-") {
-				continue
-			}
-			return false
 		}
-		if n.Kind != yaml.ScalarNode && n.Kind != yaml.SequenceNode || n.Anchor != "" || n.Style&yaml.TaggedStyle != 0 {
-			return false
+		if l[compose+"project.config_files"] != p.file.path || l[compose+"project.working_dir"] != p.dir {
+			return ""
 		}
-		if strings.Contains(n.Value, "$") {
-			x.reason = "compose_variable"
-			return false
-		}
-		for _, v := range n.Content {
-			if v.Kind != yaml.ScalarNode || v.Anchor != "" || v.Style&yaml.TaggedStyle != 0 {
-				return false
+		if l[compose+"service"] == p.service {
+			if id != "" || !validID(r.ID) || l[compose+"container-number"] != "1" || !strings.EqualFold(l[compose+"oneoff"], "false") {
+				return ""
 			}
-			if strings.Contains(v.Value, "$") {
-				x.reason = "compose_variable"
-				return false
-			}
+			id = r.ID
 		}
 	}
-	var s struct {
-		Image, Restart, CPUs string
-		Container            string `yaml:"container_name"`
-		Network              string `yaml:"network_mode"`
-		ReadOnly             bool   `yaml:"read_only"`
-		Memory               string `yaml:"mem_limit"`
-		Ports, Volumes       []string
-	}
-	if target.Decode(&s) != nil {
+	return id
+}
+
+func (x *change) project(e engine) bool {
+	l := x.info.Config.Labels
+	x.name, x.service = l[compose+"project"], l[compose+"service"]
+	path := l[compose+"project.config_files"]
+	x.dir = l[compose+"project.working_dir"]
+	x.reason = "compose_labels"
+	if !projectName.MatchString(x.name) || !namePattern.MatchString(x.service) || l[compose+"container-number"] != "1" ||
+		!strings.EqualFold(l[compose+"oneoff"], "false") || !validID(l[compose+"config-hash"]) || path == "" || x.dir == "" {
 		return false
 	}
-	project := x.info.Config.Labels["com.docker.compose.project"]
-	if s.Container == "" {
-		s.Container = project + "-" + service + "-1"
-	}
-	if s.Network == "" {
-		if root["networks"] != nil {
-			return false
-		}
-		s.Network = project + "_default"
-	} else if s.Network != "none" && s.Network != "bridge" {
+	if strings.Contains(path, ",") {
+		x.reason = "compose_multiple"
 		return false
 	}
-	if s.Restart == "" {
-		s.Restart = "no"
+	x.reason = "compose_path"
+	if x.dir != filepath.Dir(path) || !localProjectPath(path) {
+		return false
 	}
-	var cpu int64
-	if s.CPUs != "" {
-		n, err := strconv.ParseFloat(s.CPUs, 64)
-		if err != nil || !(n > 0 && n <= 64) {
-			return false
+	x.file = &projectFile{path: path}
+	x.reason = "compose_mismatch"
+	if x.current(e) != x.ID || !e.allowed() {
+		return false
+	}
+	x.reason = "compose_path"
+	x.file = openProject(path)
+	if x.file == nil || !utf8.Valid(x.file.before) {
+		return false
+	}
+	f := x.file
+	x.revision = f.revision()
+	if x.Revision != "" && x.revision != x.Revision {
+		x.conflict = true
+		return false
+	}
+	x.reason = "compose_cli"
+	for _, bin := range []string{"/usr/bin/docker", "/usr/local/bin/docker"} {
+		if _, err := exec.LookPath(bin); err == nil {
+			x.docker = bin
+			break
 		}
-		cpu = int64(n * 1e9)
+	}
+	if x.docker == "" {
+		return false
+	}
+	hash := x.hash(e.ctx, f.before)
+	if hash == "" {
+		return false
 	}
 	x.reason = "compose_mismatch"
-	h, cfg := x.info.HostConfig, x.info.Config
-	if s.Container != x.Name || !imagePattern.MatchString(s.Image) || s.Image != x.info.Image && !slices.Contains(refs, s.Image) ||
-		!projectArgs(fields["command"], cmd, cfg.Cmd) || !projectArgs(fields["entrypoint"], entrypoint, cfg.Entrypoint) ||
-		s.ReadOnly != h.ReadonlyRootfs || s.Network != h.NetworkMode || !x.projectVolumes(project, root["volumes"], s.Volumes) ||
-		s.Restart != h.RestartPolicy.Name || h.RestartPolicy.MaximumRetryCount != 0 || cpu != h.NanoCpus || projectMemory(s.Memory) != h.Memory ||
-		len(s.Ports) != len(h.PortBindings) {
+	if hash != l[compose+"config-hash"] {
 		return false
 	}
-	seen := make(map[string]bool)
-	for _, p := range s.Ports {
-		address, key, ok := strings.Cut(strings.TrimPrefix(p, "127.0.0.1:"), ":")
-		if !ok || !strings.HasPrefix(p, "127.0.0.1:") {
-			return false
-		}
-		if !strings.Contains(key, "/") {
-			key += "/tcp"
-		}
-		b := h.PortBindings[key]
-		if seen[key] || len(b) != 1 || b[0].HostIp != "127.0.0.1" || b[0].HostPort != address {
-			return false
-		}
-		seen[key] = true
+	var image struct {
+		ID                    string
+		RepoTags, RepoDigests []string
+	}
+	if !strings.HasPrefix(x.info.Image, "sha256:") || !validID(strings.TrimPrefix(x.info.Image, "sha256:")) ||
+		!e.call("GET", "/images/"+x.info.Image+"/json", nil, &image) || image.ID != x.info.Image ||
+		!slices.Contains(append(image.RepoTags, image.RepoDigests...), x.info.Config.Image) {
+		return false
+	}
+	before := x.model(e.ctx, f.before)
+	if before == nil {
+		return false
+	}
+	if x.YAML == "" {
+		x.beforeYAML = f.before
+		return f.matches(f.before)
 	}
 	x.reason = "compose_yaml"
-	field := map[string]string{"cpu": "cpus", "memory": "mem_limit", "policy": "restart", "port": "ports"}[x.Action]
-	old, value := fields[field], x.after
-	switch x.Action {
-	case "start", "stop", "restart", "delete":
-		x.reason = ""
-		return true
-	case "port":
-		if len(s.Ports) != 1 || old == nil || len(old.Content) != 1 {
-			return false
+	f.after = []byte(x.YAML)
+	if bytes.Equal(f.after, f.before) {
+		return false
+	}
+	if _, ok := x.run(e.ctx, f.after, "config", "-q"); !ok {
+		return false
+	}
+	x.reason = "compose_unsafe"
+	if !reflect.DeepEqual(before, x.model(e.ctx, f.after)) {
+		return false
+	}
+	x.resolved = x.hash(e.ctx, f.after)
+	x.after = "running"
+	return x.resolved != "" && f.matches(f.before)
+}
+
+func (p *projectOperation) up(e engine) bool {
+	if !e.allowed() {
+		return false
+	}
+	_, ok := p.run(e.ctx, nil, "up", "-d", "--no-deps", "--no-build", "--pull", "never", "--", p.service)
+	return ok
+}
+
+func (x *change) observe(e engine, hash string) (string, verification) {
+	id := x.current(e)
+	r, _, ok := e.inspect(id)
+	if !ok || r.Name != "/"+x.Name || r.Image != x.info.Image || r.Config.Labels[compose+"config-hash"] != hash {
+		return "", pending
+	}
+	return id, e.verify(id, x.Name, true, nil)
+}
+
+func (x *change) deploy(e, recovery engine) string {
+	f := x.file
+	defer f.release()
+	if x.current(e) != x.ID || !e.allowed() || !f.swap(false) {
+		return "conflict"
+	}
+	if !f.matches(f.after) {
+		return "uncertain"
+	}
+	ok := x.up(e)
+	if e.ctx.Err() != nil || !f.matches(f.after) {
+		return "uncertain"
+	}
+	old := x.info.Config.Labels[compose+"config-hash"]
+	id, status := x.observe(e, x.resolved)
+	if ok && status == verified && f.matches(f.after) {
+		return "done"
+	}
+	// A lost reply or a still-starting replacement is not a failed deployment.
+	// Restore only if the old instance survived intact or a known replacement
+	// failed health checks. Never retry the submitted configuration.
+	if !ok && id == "" {
+		id, status = x.observe(recovery, old)
+		if id == x.ID && status == verified && f.swap(true) && f.matches(f.before) {
+			return "reverted"
 		}
-		old = old.Content[0]
-		value = "127.0.0.1:" + x.after + ":" + x.key
-	case "policy":
-	case "memory":
-		value += "m"
-	case "cpu":
-		n, _ := strconv.Atoi(value)
-		value = strconv.FormatFloat(float64(n)/1000, 'f', -1, 64)
-	default:
-		return false
 	}
-	if !file.patch(target, old, field, value, service) {
-		return false
+	if status == failed && id != "" && id != x.ID && x.current(recovery) == id && recovery.allowed() &&
+		f.swap(true) && f.matches(f.before) && x.up(recovery) {
+		if _, status = x.observe(recovery, old); status == verified && f.matches(f.before) {
+			return "reverted"
+		}
 	}
-	x.reason = ""
-	return true
+	return "uncertain"
 }

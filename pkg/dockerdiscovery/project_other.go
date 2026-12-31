@@ -2,11 +2,11 @@
 
 package dockerdiscovery
 
-import "os"
+type projectOperation struct {
+	socket, revision, resolved string
+	beforeYAML                 []byte
+	conflict                   bool
+}
 
-func sameProjectSource(a, b os.FileInfo) bool { return false }
-
-func (x *change) project(e engine) bool    { return false }
-func (f *projectFile) swap(undo bool) bool { return false }
-func (f *projectFile) matches([]byte) bool { return false }
-func (f *projectFile) release()            {}
+func (x *change) project(engine) bool          { return false }
+func (x *change) deploy(engine, engine) string { return "refused" }

@@ -41,7 +41,7 @@ func TestDockerTimers(t *testing.T) {
 			}
 		}
 		step(0)
-		if reads != 1 || len(sent) != 1 || sent[0].Data != `{"full":[]}` {
+		if reads != 1 || len(sent) != 1 || sent[0].Data != `{"e":1,"f":[]}` {
 			t.Fatal("first sample")
 		}
 		step(5*time.Minute - time.Second)

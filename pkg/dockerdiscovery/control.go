@@ -10,23 +10,27 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
+const MaxControl = 400 << 10
+
 type DockerOperation struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	Action  string `json:"action"`
-	Value   string `json:"value,omitempty"`
-	Old     int    `json:"old,omitempty"`
-	Token   string `json:"token,omitempty"`
-	Confirm string `json:"confirm,omitempty"`
+	YAML     string `json:"yaml,omitempty"`
+	Revision string `json:"revision,omitempty"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Action   string `json:"action"`
+	Value    string `json:"value,omitempty"`
+	Old      int    `json:"old,omitempty"`
+	Token    string `json:"token,omitempty"`
+	Confirm  string `json:"confirm,omitempty"`
 }
 type DockerRequest struct {
 	DockerOperation
@@ -34,23 +38,25 @@ type DockerRequest struct {
 	Expires int64
 }
 type DockerReply struct {
-	Request string `json:"request,omitempty"`
-	Code    string `json:"code"`
-	Token   string `json:"token,omitempty"`
-	Before  string `json:"before,omitempty"`
-	After   string `json:"after,omitempty"`
-	Compose bool   `json:"compose,omitempty"`
-	Reason  string `json:"reason,omitempty"`
+	YAML     string `json:"yaml,omitempty"`
+	Revision string `json:"revision,omitempty"`
+	Request  string `json:"request,omitempty"`
+	Code     string `json:"code"`
+	Token    string `json:"token,omitempty"`
+	Before   string `json:"before,omitempty"`
+	After    string `json:"after,omitempty"`
+	Compose  bool   `json:"compose,omitempty"`
+	Reason   string `json:"reason,omitempty"`
 }
 
 // The sole pending preview is scoped to a task stream. A different preview
 // invalidates it. A process-wide lock also excludes a reconnect during rollback.
 type Controller struct{ plan *proposal }
 type proposal struct {
-	op     DockerOperation
-	until  time.Time
-	digest [32]byte
-	source os.FileInfo
+	token     string
+	operation [32]byte
+	until     time.Time
+	digest    [32]byte
 }
 
 var mutation sync.Mutex
@@ -77,10 +83,9 @@ type inspection struct {
 		Health                        *struct{ Status string }
 	}
 	Config struct {
-		Image, Hostname, StopSignal string
-		Labels                      map[string]string
-		Cmd, Entrypoint             []string
-		Volumes                     map[string]json.RawMessage
+		Image, StopSignal string
+		Labels            map[string]string
+		Volumes           map[string]json.RawMessage
 	}
 	HostConfig      hostSettings
 	Mounts          []json.RawMessage
@@ -94,21 +99,16 @@ type inspection struct {
 }
 type change struct {
 	DockerOperation
-	info              inspection
-	raw               map[string]json.RawMessage
-	before, after     string
-	compose           bool
-	reason            string
-	file              *projectFile
+	info          inspection
+	raw           map[string]json.RawMessage
+	before, after string
+	compose       bool
+	reason        string
+	projectOperation
 	key               string
 	updated, original map[string]any
 }
-type projectFile struct {
-	path              string
-	before, after     []byte
-	source, directory os.FileInfo
-	lock              *os.File
-}
+
 type engine struct {
 	client  *http.Client
 	ctx     context.Context
@@ -159,7 +159,7 @@ func (c *Controller) Handle(ctx context.Context, socket, raw string, allowed fun
 	reply := DockerReply{Code: "refused"}
 	done := func() string { b, _ := json.Marshal(reply); return string(b) }
 	now := time.Now()
-	if len(raw) > 2048 || json.Unmarshal([]byte(raw), &in) != nil || len(in.Request) != 32 {
+	if len(raw) > MaxControl || !utf8.ValidString(raw) || json.Unmarshal([]byte(raw), &in) != nil || len(in.Request) != 32 {
 		return done()
 	}
 	reply.Request = in.Request
@@ -172,19 +172,23 @@ func (c *Controller) Handle(ctx context.Context, socket, raw string, allowed fun
 		c.plan = nil
 		return done()
 	}
+	plan := c.plan
+	c.plan = nil
 	token := in.Token
-	if token != "" && in.Action == "delete" && in.Confirm != in.Name {
-		c.plan = nil
+	if in.Action == "compose" {
+		if in.Value != "" || in.Old != 0 || len(in.YAML) > 65536 || ((in.YAML != "" || in.Revision != "" || token != "") && (!validID(in.Revision) || in.YAML == "")) {
+			return done()
+		}
+	} else if in.Revision != "" || in.YAML != "" || token != "" && in.Action == "delete" && in.Confirm != in.Name {
 		return done()
 	}
 	in.Confirm = ""
 	in.Token = ""
-	plan := c.plan
-	c.plan = nil
+	// Persist only a digest of the exact operation, never the user's source.
+	payload, _ := json.Marshal(in.DockerOperation)
+	operation := sha256.Sum256(payload)
 	if token != "" {
-		expected := in.DockerOperation
-		expected.Token = token
-		if plan == nil || plan.op != expected || !now.Before(plan.until) {
+		if plan == nil || plan.operation != operation || plan.token != token || !now.Before(plan.until) {
 			reply.Code = "conflict"
 			return done()
 		}
@@ -193,8 +197,16 @@ func (c *Controller) Handle(ctx context.Context, socket, raw string, allowed fun
 	client.Timeout = 7 * time.Second
 	e := engine{client, ctx, allowed}
 	x := change{DockerOperation: in.DockerOperation}
+	if in.Action == "compose" {
+		prepareCtx, cancel := context.WithDeadline(ctx, time.Unix(in.Expires, 0))
+		defer cancel()
+		e.ctx = prepareCtx
+		x.socket = socket
+	}
 	if !x.prepare(e) {
-		if token == "" && x.compose {
+		if x.conflict {
+			reply.Code = "conflict"
+		} else if token == "" && x.compose {
 			reply.Reason = x.reason
 			if reply.Reason == "" {
 				reply.Reason = "compose_unsafe"
@@ -202,23 +214,26 @@ func (c *Controller) Handle(ctx context.Context, socket, raw string, allowed fun
 		}
 		return done()
 	}
-	spec, _ := json.Marshal([]any{x.info.ID, x.info.Created, x.info.Image, x.info.Name, x.info.State, x.raw["Config"], x.raw["HostConfig"], x.raw["Mounts"], x.info.NetworkSettings})
-	fingerprint := sha256.Sum256(append(spec, x.file.content()...))
+	if !allowed() || e.ctx.Err() != nil {
+		return done()
+	}
+	if in.Action == "compose" && in.YAML == "" {
+		reply.Code, reply.YAML, reply.Revision, reply.Compose = "source", string(x.beforeYAML), x.revision, true
+		return done()
+	}
+	spec, _ := json.Marshal([]any{x.info.ID, x.info.Created, x.info.Image, x.info.Name, x.info.State, x.raw["Config"], x.raw["HostConfig"], x.raw["Mounts"], x.info.NetworkSettings, x.resolved})
+	fingerprint := sha256.Sum256(spec)
 	if token == "" {
 		var b [16]byte
 		if _, err := rand.Read(b[:]); err != nil {
 			return done()
 		}
 		in.Token = hex.EncodeToString(b[:])
-		c.plan = &proposal{op: in.DockerOperation, until: now.Add(30 * time.Second), digest: fingerprint}
-		if x.file != nil {
-			c.plan.source = x.file.source
-		}
+		c.plan = &proposal{operation: operation, token: in.Token, until: time.Now().Add(30 * time.Second), digest: fingerprint}
 		reply.Code, reply.Token, reply.Before, reply.After, reply.Compose = "preview", in.Token, x.before, x.after, x.compose
 		return done()
 	}
-	if !allowed() || ctx.Err() != nil || !inWindow(in.Expires, time.Now()) || plan.digest != fingerprint || !time.Now().Before(plan.until) ||
-		(x.file != nil && (plan.source == nil || !sameProjectSource(plan.source, x.file.source))) {
+	if !allowed() || ctx.Err() != nil || !inWindow(in.Expires, time.Now()) || plan.digest != fingerprint || !time.Now().Before(plan.until) {
 		reply.Code = "conflict"
 		return done()
 	}
@@ -231,12 +246,6 @@ func (c *Controller) Handle(ctx context.Context, socket, raw string, allowed fun
 }
 func inWindow(expires int64, now time.Time) bool {
 	return expires > now.Unix() && expires <= now.Unix()+12
-}
-func (p *projectFile) content() []byte {
-	if p != nil {
-		return p.before
-	}
-	return nil
 }
 func (x *change) prepare(e engine) bool {
 	r, raw, ok := e.inspect(x.ID)
@@ -258,22 +267,17 @@ func (x *change) prepare(e engine) bool {
 	}
 	for _, m := range r.Mounts {
 		var v struct{ Type string }
-		if json.Unmarshal(m, &v) != nil || v.Type != "volume" {
+		if json.Unmarshal(m, &v) != nil || v.Type != "volume" && (!x.compose || v.Type != "bind" && v.Type != "tmpfs") {
 			return false
 		}
 	}
 	x.info, x.raw = r, raw
 	x.before = r.State.Status
 	running := x.before == "running"
-	// Lifecycle operations never rewrite the project. They still require
-	// the same verified single-service identity as configuration changes.
+	// Lifecycle actions always use the exact Engine ID, even without a CLI.
 	switch x.Action {
-	case "start", "stop", "restart", "delete":
-		if x.compose && !x.project(e) {
-			return false
-		}
-	}
-	switch x.Action {
+	case "compose":
+		return x.compose && healthy(r) && x.project(e)
 	case "start":
 		x.after = "running"
 		return !running
@@ -287,7 +291,7 @@ func (x *change) prepare(e engine) bool {
 		x.after = "removed"
 		return !running
 	}
-	if running && r.State.Health != nil && r.State.Health.Status != "healthy" {
+	if x.compose || running && r.State.Health != nil && r.State.Health.Status != "healthy" {
 		return false
 	}
 	x.original = map[string]any{}
@@ -366,7 +370,7 @@ func (x *change) prepare(e engine) bool {
 	if x.before == x.after {
 		return false
 	}
-	return !x.compose || x.project(e)
+	return true
 }
 func (e engine) action(id, action string) bool {
 	return validID(id) && e.call("POST", "/containers/"+id+"/"+action, nil, nil)
@@ -481,8 +485,6 @@ func (e engine) update(id string, values map[string]any) (bool, bool) {
 	return status == http.StatusOK && len(response.Warnings) == 0, status != 0
 }
 
-func (x *change) intact() bool { return x.file == nil || x.file.matches(x.file.after) }
-
 func (x *change) apply(e engine) string {
 	if !e.allowed() || e.ctx.Err() != nil {
 		return "refused"
@@ -494,10 +496,9 @@ func (x *change) apply(e engine) string {
 	e.ctx = forward
 	id := x.ID
 	running := x.info.State.Status == "running"
-	if x.file != nil && x.file.after == nil && !x.file.matches(x.file.before) {
-		return "conflict"
-	}
 	switch x.Action {
+	case "compose":
+		return x.deploy(e, recovery)
 	case "delete":
 		if e.remove(id, x.Name) {
 			return "done"
@@ -523,35 +524,10 @@ func (x *change) apply(e engine) string {
 		}
 		return "uncertain"
 	}
-	if x.file != nil {
-		defer x.file.release()
-		if !x.file.swap(false) {
-			return "conflict"
-		}
-		if !x.intact() {
-			return "uncertain"
-		}
+	if x.Action == "port" {
+		return x.replace(e, recovery)
 	}
-	result := "uncertain"
-	if !e.allowed() || e.ctx.Err() != nil {
-		result = "refused" // No engine mutation attempted.
-	} else if x.Action == "port" {
-		result = x.replace(e, recovery)
-	} else {
-		result = x.update(e, recovery, running)
-	}
-	if x.file != nil {
-		if !x.intact() {
-			return "uncertain"
-		}
-		// An uncertain engine result must never silently reinstall the old file.
-		if result == "reverted" || result == "refused" {
-			if !x.file.swap(true) || !x.file.matches(x.file.before) {
-				return "uncertain"
-			}
-		}
-	}
-	return result
+	return x.update(e, recovery, running)
 }
 
 func (x *change) update(e, recovery engine, running bool) string {
@@ -567,7 +543,7 @@ func (x *change) update(e, recovery engine, running bool) string {
 	// An external resource edit or a lost reply is not permission to
 	// unconditionally overwrite the current value with our preview.
 	r, _, ok := recovery.inspect(x.ID)
-	if !ok || r.Name != "/"+x.Name || r.State.Status != x.info.State.Status || !x.intact() {
+	if !ok || r.Name != "/"+x.Name || r.State.Status != x.info.State.Status {
 		return "uncertain"
 	}
 	if settingsMatch(r.HostConfig, x.updated) {
@@ -630,7 +606,7 @@ func (x *change) replace(e, recovery engine) string {
 					return "uncertain"
 				case verified:
 					r, _, ok := e.inspect(next.ID)
-					if !ok || !healthy(r) || !matches(r, x.Name, pins) || !x.intact() {
+					if !ok || !healthy(r) || !matches(r, x.Name, pins) {
 						return "uncertain"
 					}
 					if !e.remove(x.ID, backup) {
@@ -644,7 +620,7 @@ func (x *change) replace(e, recovery engine) string {
 				}
 			}
 			r, _, ok := recovery.inspect(next.ID)
-			if !ok || !matches(r, x.Name, pins) || !x.intact() {
+			if !ok || !matches(r, x.Name, pins) {
 				return "uncertain"
 			}
 			if r.State.Status == "running" && !recovery.stop(next.ID, x.Name) {
@@ -658,7 +634,7 @@ func (x *change) replace(e, recovery engine) string {
 		}
 	}
 	r, _, ok := recovery.inspect(x.ID)
-	if !ok || r.State.Status != "exited" || !x.intact() {
+	if !ok || r.State.Status != "exited" {
 		return "uncertain"
 	}
 	if matches(r, backup, x.info.HostConfig.PortBindings) {

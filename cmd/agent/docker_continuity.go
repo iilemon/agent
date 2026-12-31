@@ -70,7 +70,7 @@ func (c *dockerContinuity) disconnect(cause error) {
 }
 
 func (c *dockerContinuity) acquire(socket string, d *dockerSession) *dockerWatch {
-	if w := c.watch; w != nil && d.signals && w.expiry != nil && w.expiry.Stop() && w.eligible(socket) && len(w.mode) == 0 && w.signals.Resume() {
+	if w := c.watch; w != nil && w.expiry != nil && w.expiry.Stop() && w.eligible(socket) && len(w.mode) == 0 && w.signals.Resume() {
 		w.expiry = nil
 		// An authoritative list always follows, even on a warm connection.
 		select {
@@ -83,14 +83,10 @@ func (c *dockerContinuity) acquire(socket string, d *dockerSession) *dockerWatch
 	c.close()
 	ctx, cancel := context.WithCancel(context.Background())
 	w := &dockerWatch{socket: socket, cancel: cancel, mode: make(chan bool, 2), dirty: make(chan struct{}, 1), done: make(chan struct{})}
-	if d.signals || d.alerts {
-		w.signals = new(dockerdiscovery.Signals)
-	}
-	if d.signals {
-		w.source, _ = os.Stat(socket)
-		_, w.proxy = os.LookupEnv("NDM_DOCKER_PROXY")
-		w.config = loadRuntimeConfig()
-	}
+	w.signals = new(dockerdiscovery.Signals)
+	w.source, _ = os.Stat(socket)
+	_, w.proxy = os.LookupEnv("NDM_DOCKER_PROXY")
+	w.config = loadRuntimeConfig()
 	c.watch = w
 	go func() { defer close(w.done); dockerdiscovery.Watch(ctx, socket, w.mode, w.dirty, w.signals) }()
 	return w

@@ -8,28 +8,23 @@ import (
 )
 
 func TestDockerNetworkPatch(t *testing.T) {
-	s := dockerSender{compact: true}
+	var s dockerSender
 	r := dockerdiscovery.Container{ID: "a", Name: "one", Image: "web", Mode: "host", Ports: "[]"}
 	sample := func() string { return s.sample([]dockerdiscovery.Container{r}, time.Now(), false).Data }
 	if !strings.Contains(sample(), "host") {
 		t.Fatal("missing mode")
 	}
 	r.Mode = "bridge"
-	if !strings.Contains(sample(), "upsert") {
+	if !strings.Contains(sample(), `"u":`) {
 		t.Fatal("lost mode")
 	}
 	r.Ports = `[{"PrivatePort":80,"Type":"tcp"}]`
-	if !strings.Contains(sample(), "PrivatePort") {
+	if !strings.Contains(sample(), `"d":80`) {
 		t.Fatal("lost ports")
 	}
 	r.Name = "renamed"
-	if strings.Contains(sample(), "PrivatePort") {
+	if strings.Contains(sample(), `"d":80`) {
 		t.Fatal("redundant ports")
-	}
-	legacy := []dockerdiscovery.Container{r}
-	stripNetwork(legacy)
-	if legacy[0].Mode != "" || legacy[0].Ports != "" {
-		t.Fatal("legacy exposure")
 	}
 	rows := make([]dockerdiscovery.Container, 512)
 	for i := range rows {

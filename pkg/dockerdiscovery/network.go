@@ -11,7 +11,11 @@ import (
 // observation), [] (none) and "limit" (too many to send) are distinct.
 type Ports string
 
-func (p Ports) MarshalJSON() ([]byte, error) { return []byte(p), nil }
+// Only bindings' validated IP literals, port numbers and protocol enums
+// are encoded here. Keep the proxy projection in Engine format.
+var portKeys = strings.NewReplacer(`"IP":`, `"a":`, `"PublicPort":`, `"u":`, `"PrivatePort":`, `"d":`, `"Type":`, `"y":`)
+
+func (p Ports) MarshalJSON() ([]byte, error) { return []byte(portKeys.Replace(string(p))), nil }
 
 type port struct {
 	IP          string `json:",omitempty"`

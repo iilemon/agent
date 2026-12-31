@@ -3,6 +3,8 @@ package dockerdiscovery
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -15,71 +17,16 @@ import (
 
 var projectName = regexp.MustCompile("^[a-z0-9][a-z0-9_-]*$")
 
-func (x *change) project(e engine) bool {
-	const p = "com.docker.compose."
-	labels := x.info.Config.Labels
-	name, service := labels[p+"project"], labels[p+"service"]
-	path, dir := labels[p+"project.config_files"], labels[p+"project.working_dir"]
-	x.reason = "compose_labels"
-	if !projectName.MatchString(name) || !namePattern.MatchString(service) || labels[p+"container-number"] != "1" ||
-		!strings.EqualFold(labels[p+"oneoff"], "false") || !validID(labels[p+"config-hash"]) || path == "" || dir == "" {
-		return false
-	}
-	// Compose joins paths with commas. A literal comma is ambiguous too.
-	if strings.Contains(path, ",") {
-		x.reason = "compose_multiple"
-		return false
-	}
-	if dir != filepath.Dir(path) || !localProjectPath(path) {
-		x.reason = "compose_path"
-		return false
-	}
-	// Before touching disk, cross-check the unique service and immutable
-	// local image. Never invoke Compose or resolve a tag over the network.
-	x.reason = "compose_mismatch"
-	var image struct {
-		ID                    string
-		RepoTags, RepoDigests []string
-		Config                struct{ Cmd, Entrypoint []string }
-	}
-	if !strings.HasPrefix(x.info.Image, "sha256:") || !validID(strings.TrimPrefix(x.info.Image, "sha256:")) ||
-		!e.call("GET", "/images/"+x.info.Image+"/json", nil, &image) || image.ID != x.info.Image {
-		return false
-	}
-	var rows []struct {
-		ID, ImageID string
-		Names       []string
-		Labels      map[string]string
-	}
-	if !e.call("GET", "/containers/json?all=1", nil, &rows) {
-		return false
-	}
-	seen := false
-	for _, r := range rows {
-		if r.Labels[p+"project"] != name || r.Labels[p+"service"] != service {
-			continue
-		}
-		if seen || r.ID != x.ID || r.ImageID != x.info.Image || len(r.Names) != 1 || r.Names[0] != "/"+x.Name ||
-			r.Labels[p+"project.working_dir"] != dir || r.Labels[p+"project.config_files"] != path ||
-			r.Labels[p+"config-hash"] != labels[p+"config-hash"] || r.Labels[p+"container-number"] != "1" ||
-			r.Labels[p+"oneoff"] != labels[p+"oneoff"] {
-			return false
-		}
-		seen = true
-	}
-	if !seen || !e.allowed() || e.ctx.Err() != nil {
-		return false
-	}
-	file := openProject(path)
-	if file == nil {
-		x.reason = "compose_path"
-		return false
-	}
-	if !x.editProject(file, service, append(image.RepoTags, image.RepoDigests...), image.Config.Cmd, image.Config.Entrypoint) {
-		return false
-	}
-	x.file, x.reason = file, ""
-	return true
+type projectFile struct {
+	path              string
+	before, after     []byte
+	source, directory os.FileInfo
+	lock              *os.File
+}
+
+func (f *projectFile) revision() string {
+	st := f.source.Sys().(*syscall.Stat_t)
+	return fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "%s:%d:%d:%v:%s", f.path, st.Dev, st.Ino, st.Ctim, f.before)))
 }
 
 func localProjectPath(path string) bool {
@@ -92,10 +39,8 @@ func localProjectPath(path string) bool {
 	default:
 		return false
 	}
-	if root, set := os.LookupEnv("NDM_COMPOSE_ROOT"); set {
-		return filepath.IsAbs(root) && root != "/" && filepath.Clean(root) == root && strings.HasPrefix(path, root+"/")
-	}
-	return true
+	root := os.Getenv("NDM_COMPOSE_ROOT")
+	return filepath.IsAbs(root) && root != "/" && filepath.Clean(root) == root && strings.HasPrefix(path, root+"/")
 }
 
 // Walk from / without following links, even if an ancestor changes between

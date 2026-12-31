@@ -1,6 +1,6 @@
 # Docker discovery and control on Linux
 
-Collection requires both `nezha-docker-discovery=1` and `nezha-docker-delta=2`
+Collection requires `nezha-docker-discovery=1`, `nezha-docker-delta=2` and `nezha-docker-keys=1`
 on each connection. Missing, duplicate or unsupported capabilities leave the
 native monitoring and task streams unchanged. Control is negotiated separately.
 With events available, inventory is reconciled every five minutes. If the event
@@ -59,6 +59,8 @@ the OS privileges of its socket.
 Control requires **all** of the following at the same time.
 
 * Linux, no proxy variable and an absolute local engine socket.
+* Verified TLS or a literal loopback dashboard connection. Insecure TLS
+  disables control. Keep any reverse proxy and local transport trusted.
 * Command execution permitted locally, current discovery and delta
   negotiation, a control-capable dashboard, and server-side administrator
   authorization.
@@ -71,35 +73,40 @@ requests. Old plans are not reusable. Do not interrupt recovery to switch versio
 
 ### Compose files
 
-Inventory uses the Compose labels only as a flag. No scans, project reads
-or extra periodic inspections. On an authorized request the agent checks
-project.config_files and project.working_dir against the project, service,
-unique container, local image and live settings at preview and confirmation.
-The project name can differ from the directory. A single absolute .yaml or
-.yml file in its working directory can be nested and contain spaces.
-NDM_COMPOSE_ROOT optionally confines it to one absolute subtree. Empty
-disables Compose control. Multiple files, commas, missing or inconsistent
-metadata and unverifiable projects stay read-only, including lifecycle actions.
+Discovery sends only a Compose flag. Start, stop, restart and delete use
+the individual Engine ID and never need a project or CLI. A subsequent
+Compose run may recreate a deleted container.
 
-Use a trusted local Linux engine and trusted project authors. Labels are
-not authenticated provenance. Restrict the root when engine users can set
-labels. Use the read-only proxy for untrusted engines. Ancestors must be
-agent- or root-owned without shared writes (root sticky ancestors excepted).
-The agent must own the directory and single-link regular file (0600, 0640
-or 0644, up to 64 KiB). No symlinks, ACLs or extended attributes. Requires
-openat2 and a supported local filesystem (ext4, XFS, tmpfs, overlay, Btrfs,
-F2FS). Atomic replacement preserves uid, gid and mode, not timestamps.
+Raw YAML editing is optional. Set `NDM_COMPOSE_ROOT` to an absolute trusted
+project directory (never `/`) and install Docker at `/usr/bin/docker` or
+`/usr/local/bin/docker` with a system Compose plugin. This grants command-
+enabled dashboard administrators access to **all** text in eligible files,
+including secrets. Use only with trusted administrators, engine, project
+authors, plugin, local .env and dependencies. Labels alone cannot prove
+ownership. Never share this root with untrusted users or containers.
 
-Only the requested scalar is patched. Comments, unrelated services and
-opaque values such as environment references remain untouched. Variables in
-required fields, inherited settings, multiple documents and unsupported
-networks or mounts fail closed. No .env evaluation or stack operations.
-A later Compose reconciliation can recreate the container. The agent does
-not forge new config hashes. Lifecycle requests leave the file unchanged.
+* One UTF-8 .yml or .yaml file up to 64 KiB in its labeled working directory.
+  Custom `-p` and `-f`, spaces, nested paths and static container names work.
+  Ambiguous paths, multiple files, remote sources and links are unsupported.
+* Agent-owned directory and single-link regular file (0600, 0640 or 0644).
+  Ancestors must belong to root or the agent, without shared writes except
+  root-owned sticky parents. Requires openat2 and a local filesystem such as
+  ext4, XFS, tmpfs, overlay, Btrfs or F2FS. No ACLs or extended attributes.
+* One healthy running instance with matching image, name, project and
+  Compose `config --hash`. The CLI has a restricted environment. Projects
+  requiring shell-only variables or other Compose versions may fail checks.
+* The original bytes are served on demand. Preview and confirmation validate
+  the proposed file using `config -q` and compare resolved models in memory.
+  Only one service can change. Keep the image, mounts, dependencies, shared
+  resources and instance count intact. Builds and elevated privileges are
+  unsupported. The agent writes the submitted text and runs
+  `up -d --no-deps --no-build --pull never -- SERVICE`. This may recreate
+  the selected container and discard its writable layer.
 
-Exclude concurrent writers. Advisory directory locks cannot stop external
-writers that ignore them. The engine and file cannot commit atomically.
-There is no persistent backup or crash journal.
+Exclude other writers. Advisory locks and a file revision cannot make the
+Engine and atomic file replacement transactional. Replacement preserves
+owner, group and mode. The original is kept in memory for verified recovery
+during this operation only. Maintain an independent backup before editing.
 
 ### Verification and recovery
 

@@ -23,19 +23,19 @@ var ErrEngine = errors.New("engine socket unavailable")
 var errSocket = errors.New("collector socket unavailable")
 
 type Container struct {
-	Compose  bool   `json:"compose"`
-	Crash    bool   `json:"crash,omitempty"`
-	Restarts string `json:"restarts,omitempty"`
-	Mode     string `json:"network_mode,omitempty"`
-	Ports    Ports  `json:"ports,omitempty"`
-	Created  int64  `json:"created,omitempty"`
-	Started  int64  `json:"started,omitempty"`
+	Compose  bool   `json:"o"`
+	Crash    bool   `json:"x,omitempty"`
+	Restarts string `json:"r,omitempty"`
+	Mode     string `json:"m,omitempty"`
+	Ports    Ports  `json:"p,omitempty"`
+	Created  int64  `json:"c,omitempty"`
+	Started  int64  `json:"t,omitempty"`
 
-	ID     string `json:"id"`
-	Name   string `json:"name"`
-	Image  string `json:"image"`
-	State  string `json:"state"`
-	Health string `json:"health,omitempty"`
+	ID     string `json:"i"`
+	Name   string `json:"n"`
+	Image  string `json:"g"`
+	State  string `json:"s"`
+	Health string `json:"h,omitempty"`
 }
 
 // Bound byte lengths before matching. Counted repetitions expand into large

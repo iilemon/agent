@@ -75,7 +75,7 @@ func TestDockerAutomaticReadAndWriteSeparation(t *testing.T) {
 	publishRuntimeConfig(model.AgentConfig{})
 	t.Setenv("NDM_DOCKER_PROXY", "")
 	t.Setenv("NDM_DOCKER_SOCKET", "/tmp/lab.sock")
-	o := dockerOffer{socket: "/tmp/lab.sock", header: metadata.Pairs("nezha-docker-control", "1", dockerCapability, "1", dockerDeltaCapability, "2")}
+	o := dockerOffer{protected: true, socket: "/tmp/lab.sock", header: metadata.Pairs("nezha-docker-control", "1", dockerCapability, "1", dockerDeltaCapability, "2", "nezha-docker-keys", "1")}
 	check := func(want bool) {
 		t.Helper()
 		md, _ := metadata.FromOutgoingContext(o.context(t.Context()))
@@ -87,6 +87,9 @@ func TestDockerAutomaticReadAndWriteSeparation(t *testing.T) {
 		t.Fatal("proxy bypass")
 	}
 	os.Unsetenv("NDM_DOCKER_PROXY")
+	o.protected = false
+	check(false)
+	o.protected = true
 	check(true)
 	os.Unsetenv("NDM_DOCKER_SOCKET")
 	o.socket = "/var/run/docker.sock"
@@ -126,5 +129,18 @@ func TestDockerAutomaticReadAndWriteSeparation(t *testing.T) {
 	t.Setenv("NDM_DOCKER_SOCKET", "tcp://localhost:2375")
 	if discoveryAccepted(metadata.Pairs(dockerCapability, "1", dockerDeltaCapability, "2"), discoverySocket()) {
 		t.Fatal("remote socket")
+	}
+}
+
+func TestDockerProtectedControl(t *testing.T) {
+	for _, tc := range []struct {
+		server              string
+		tls, insecure, want bool
+	}{
+		{"127.0.0.1:80", false, false, true}, {"[::1]:80", false, false, true}, {"panel:80", false, false, false}, {"panel:443", true, false, true}, {"panel:443", true, true, false},
+	} {
+		if protectedControl(connectionConfigTuple{Server: tc.server, TLS: tc.tls, InsecureTLS: tc.insecure}) != tc.want {
+			t.Fatal(tc)
+		}
 	}
 }

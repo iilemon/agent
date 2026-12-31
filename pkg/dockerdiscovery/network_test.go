@@ -32,7 +32,7 @@ func TestDockerNetwork(t *testing.T) {
 		t.Fatal("invalid network")
 	}
 	var v summary
-	v.Ports = ports
+	v.Ports = json.RawMessage(ports)
 	v.HostConfig.NetworkMode = "container:worker"
 	v.ID = strings.Repeat("a", 64)
 	v.Names[0] = "/demo"

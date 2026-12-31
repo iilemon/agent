@@ -40,7 +40,7 @@ func TestDockerTransportLease(t *testing.T) {
 	var c dockerContinuity
 	defer c.close()
 	first := func() *dockerWatch {
-		w := c.acquire(socket, &dockerSession{signals: true})
+		w := c.acquire(socket, &dockerSession{})
 		select {
 		case up := <-w.mode:
 			if !up {
@@ -53,7 +53,7 @@ func TestDockerTransportLease(t *testing.T) {
 	}
 	w := first()
 	c.disconnect(io.EOF)
-	d := &dockerSession{signals: true}
+	d := &dockerSession{}
 	if c.acquire(socket, d) != w || !d.resumed {
 		t.Fatal("lost warm subscription")
 	}
@@ -63,40 +63,29 @@ func TestDockerTransportLease(t *testing.T) {
 	}
 	w = first()
 	c.disconnect(io.EOF)
-	if c.acquire(socket, &dockerSession{}) == w {
-		t.Fatal("legacy reuse")
-	}
-	c.close()
-	w = first()
-	c.disconnect(io.EOF)
 	if err := os.Rename(socket, socket+".old"); err != nil {
 		t.Fatal(err)
 	}
-	if c.acquire(socket, &dockerSession{signals: true}) == w {
+	if c.acquire(socket, &dockerSession{}) == w {
 		t.Fatal("changed socket")
 	}
 }
 
-func TestDockerEditCompatibility(t *testing.T) {
-	for _, capable := range []bool{false, true} {
-		s := dockerSender{compact: true, timeEdit: capable}
-		row := dockerdiscovery.Container{ID: "a", Image: "demo", State: "running"}
-		sample := func() *pb.TaskResult { return s.sample([]dockerdiscovery.Container{row}, time.Now(), false) }
-		sample()
-		for _, stamp := range []int64{55, 0} {
-			row.Started = stamp
-			var f dockerFrame
-			if json.Unmarshal([]byte(sample().Data), &f) != nil || sample() != nil {
-				t.Fatal("duplicate")
-			}
-			if capable {
-				e := f.Edit["a"]
-				if e.Started == nil || *e.Started != stamp || f.Upsert != nil {
-					t.Fatal("edit")
-				}
-			} else if len(f.Upsert) != 1 || f.Upsert[0].Started != stamp {
-				t.Fatal("fallback")
-			}
+func TestDockerStartEdits(t *testing.T) {
+	var s dockerSender
+	row := dockerdiscovery.Container{ID: "a", Image: "demo", State: "running"}
+	sample := func() *pb.TaskResult { return s.sample([]dockerdiscovery.Container{row}, time.Now(), false) }
+	sample()
+	for _, stamp := range []int64{55, 0} {
+		row.Started = stamp
+		var f dockerFrame
+		if json.Unmarshal([]byte(sample().Data), &f) != nil || sample() != nil {
+			t.Fatal("duplicate")
+		}
+
+		e := f.Edit["a"]
+		if e.Started == nil || *e.Started != stamp || f.Upsert != nil {
+			t.Fatal("edit")
 		}
 	}
 }

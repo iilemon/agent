@@ -7,8 +7,6 @@ import (
 	"runtime"
 
 	"google.golang.org/grpc/metadata"
-
-	"github.com/nezhahq/agent/pkg/dockerdiscovery"
 )
 
 const dockerCapability = "nezha-docker-discovery"
@@ -43,19 +41,12 @@ func discoverySocket() string {
 
 func discoveryOffer(ctx context.Context, socket string) context.Context {
 	if filepath.IsAbs(socket) {
-		return metadata.AppendToOutgoingContext(ctx, dockerCapability, "1", dockerDeltaCapability, "2")
+		return metadata.AppendToOutgoingContext(ctx, dockerCapability, "1", dockerDeltaCapability, "2", "nezha-docker-keys", "1")
 	}
 	return ctx
 }
 
 func discoveryAccepted(header metadata.MD, socket string) bool {
-	values := header.Get(dockerCapability)
-	return filepath.IsAbs(socket) && len(values) == 1 && values[0] == "1" && dockerDeltaAccepted(header)
-}
-
-func stripNetwork(rows []dockerdiscovery.Container) {
-	for i := range rows {
-		rows[i].Mode = ""
-		rows[i].Ports = ""
-	}
+	has := func(k, v string) bool { values := header.Get(k); return len(values) == 1 && values[0] == v }
+	return filepath.IsAbs(socket) && has(dockerCapability, "1") && has(dockerDeltaCapability, "2") && has("nezha-docker-keys", "1")
 }

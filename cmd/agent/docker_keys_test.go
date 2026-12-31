@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"github.com/nezhahq/agent/pkg/dockerdiscovery"
 	"google.golang.org/grpc/metadata"
 	"strings"
@@ -10,44 +9,27 @@ import (
 )
 
 func TestDockerKeyAgreement(t *testing.T) {
-	md := metadata.Pairs(dockerDeltaCapability, "2", "nezha-docker-compact", "1")
-	o := dockerOffer{header: md}
-	if o.shortKeys() {
-		t.Fatal("compact is not key negotiation")
+	md := metadata.Pairs(dockerCapability, "1", dockerDeltaCapability, "2")
+	if discoveryAccepted(md, "/socket") {
+		t.Fatal("missing keys")
 	}
 	md.Set("nezha-docker-keys", "1")
-	if !o.shortKeys() {
-		t.Fatal("missing handshake")
+	if !discoveryAccepted(md, "/socket") {
+		t.Fatal("negotiation")
 	}
 	md.Append("nezha-docker-keys", "1")
-	if o.shortKeys() {
+	if discoveryAccepted(md, "/socket") {
 		t.Fatal("ambiguous")
 	}
-	raw, _ := json.Marshal(map[string]string{"name": "\\\"name\":id", "image": "name"})
-	var value map[string]string
-	if json.Unmarshal(dockerKeys(raw), &value) != nil || value["n"] != "\\\"name\":id" || value["g"] != "name" {
-		t.Fatal(value)
+	var s dockerSender
+	row := dockerdiscovery.Container{ID: strings.Repeat("a", 64), Name: "app", State: "running", Image: "app:1", Ports: `[{"IP":"127.0.0.1","PublicPort":8080,"PrivatePort":80,"Type":"tcp"}]`}
+	sample := func() string { return s.sample([]dockerdiscovery.Container{row}, time.Now(), false).Data }
+	full := sample()
+	if !strings.Contains(full, `"f":[{"o":false,"p":[{"a":"127.0.0.1","u":8080,"d":80,"y":"tcp"}]`) {
+		t.Fatal(full)
 	}
-	r := dockerdiscovery.Container{ID: strings.Repeat("a", 64), Name: "app", State: "running", Image: "app:1", Ports: `[{"IP":"127.0.0.1","PublicPort":8080,"PrivatePort":80,"Type":"tcp"}]`}
-	for _, short := range []bool{false, true} {
-		s := dockerSender{compact: true, shortKeys: short}
-		now := time.Now()
-		sample := func(rows []dockerdiscovery.Container) *string {
-			p := s.sample(rows, now, false)
-			if p == nil {
-				return nil
-			}
-			return &p.Data
-		}
-		full := *sample([]dockerdiscovery.Container{r})
-		if strings.Contains(full, "PublicPort") == short || strings.Contains(full, `"f":`) != short || sample([]dockerdiscovery.Container{r}) != nil {
-			t.Fatal(full)
-		}
-		changed := r
-		changed.State = "exited"
-		patch := *sample([]dockerdiscovery.Container{changed})
-		if strings.Contains(patch, `"j":`) != short || !strings.Contains(patch, `"s":"exited"`) {
-			t.Fatal(patch)
-		}
+	row.State = "exited"
+	if patch := sample(); !strings.Contains(patch, `"j":`) || !strings.Contains(patch, `"s":"exited"`) {
+		t.Fatal(patch)
 	}
 }
