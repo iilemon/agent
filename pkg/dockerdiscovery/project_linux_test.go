@@ -102,7 +102,7 @@ func TestControlAutomaticProject(t *testing.T) {
 		mode string
 		want bool
 	}{
-		{"auto", true}, {"lifecycle", true}, {"missing", false}, {"explicit", true}, {"unclean-root", false}, {"wrong-root", false}, {"disabled", false},
+		{"auto", true}, {"bind", false}, {"lifecycle", true}, {"missing", false}, {"explicit", true}, {"unclean-root", false}, {"wrong-root", false}, {"disabled", false},
 		{"relative-root", false}, {"project-alias", false}, {"wrong-file", false}, {"forged", false},
 		{"name", false}, {"duplicate", false}, {"command", false}, {"live-policy", false}, {"hash", false},
 		{"image-id", false}, {"tag", false}, {"different-service", false}, {"bad-ancestor", false},
@@ -120,6 +120,8 @@ func TestControlAutomaticProject(t *testing.T) {
 			row := map[string]any{"Id": op.ID, "Names": []string{info.Name}, "ImageID": info.Image, "Labels": labels}
 			rows := []map[string]any{row}
 			switch tc.mode {
+			case "bind":
+				info.HostConfig.Binds = []string{"/private:/data:rw"}
 			case "lifecycle":
 				op.Action, op.Value = "stop", ""
 			case "missing":

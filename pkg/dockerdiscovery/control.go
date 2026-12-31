@@ -244,21 +244,17 @@ func (x *change) prepare(e engine) bool {
 		return false
 	}
 	for k := range r.Config.Labels {
-		if strings.HasPrefix(k, "com.docker.compose.") {
-			x.compose = true
+		if strings.HasPrefix(k, "com.docker.swarm.") || strings.HasPrefix(k, "io.kubernetes.") {
+			return false
 		}
+		x.compose = x.compose || strings.HasPrefix(k, "com.docker.compose.")
 	}
 	h := r.HostConfig
 	if r.Config.StopSignal != "" && r.Config.StopSignal != "SIGTERM" && r.Config.StopSignal != "15" {
 		return false
 	}
-	if h.AutoRemove || h.Privileged || h.PidMode != "" || h.UTSMode != "" || h.IpcMode == "host" || strings.HasPrefix(h.IpcMode, "container:") || h.NetworkMode == "host" || strings.HasPrefix(h.NetworkMode, "container:") || len(h.Binds)+len(h.CapAdd)+len(h.Devices)+len(h.DeviceRequests)+len(h.VolumesFrom)+len(h.Links) > 0 {
+	if h.AutoRemove || h.Privileged || h.PidMode != "" || h.UTSMode != "" || h.IpcMode == "host" || strings.HasPrefix(h.IpcMode, "container:") || h.NetworkMode == "host" || strings.HasPrefix(h.NetworkMode, "container:") || (!x.compose && len(h.Binds) != 0) || len(h.CapAdd)+len(h.Devices)+len(h.DeviceRequests)+len(h.VolumesFrom)+len(h.Links) > 0 {
 		return false
-	}
-	for k := range r.Config.Labels {
-		if strings.HasPrefix(k, "com.docker.swarm.") || strings.HasPrefix(k, "io.kubernetes.") {
-			return false
-		}
 	}
 	for _, m := range r.Mounts {
 		var v struct{ Type string }

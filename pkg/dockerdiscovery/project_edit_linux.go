@@ -133,7 +133,10 @@ func projectMemory(s string) int64 {
 // Short syntax for project-scoped named volumes only. A bind or anonymous
 // volume cannot be inferred from a matching destination alone.
 func (x *change) projectVolumes(project string, definitions *yaml.Node, specs []string) bool {
-	if len(specs) != len(x.info.Mounts) || len(x.info.HostConfig.Mounts) > len(specs) {
+	// Compose also encodes named volumes as Binds. Require an exact
+	// named-volume match in both requested and resolved mounts.
+	binds := x.info.HostConfig.Binds
+	if len(specs) != len(x.info.Mounts) || len(x.info.HostConfig.Mounts) != 0 || len(binds) != len(specs) {
 		return false
 	}
 	vols := projectMap(definitions)
@@ -154,11 +157,11 @@ func (x *change) projectVolumes(project string, definitions *yaml.Node, specs []
 		if json.Unmarshal(raw, &m) != nil || m.Type != "volume" || m.Name == "" {
 			return false
 		}
-		key := m.Destination
+		key, mode := m.Destination, ":rw"
 		if !m.RW {
-			key += ":ro"
+			key, mode = key+":ro", ":ro"
 		}
-		if expected[key] != m.Name {
+		if expected[key] != m.Name || !slices.Contains(binds, m.Name+":"+m.Destination+mode) {
 			return false
 		}
 		delete(expected, key)
