@@ -155,7 +155,7 @@ func TestComposeAdmission(t *testing.T) {
 		t.Fatal("unset root must allow a local project")
 	}
 	labels[compose+"project.config_files"] += ",override.yml"
-	reject("compose_multiple")
+	reject("compose_path")
 	delete(labels, compose+"project.config_files")
 	reject("compose_labels")
 	op = DockerOperation{ID: id, Name: op.Name, Action: "policy", Value: "always"}
@@ -172,7 +172,7 @@ func TestComposeLiteralIdentity(t *testing.T) {
 	x.name, x.service = "demo", "db"
 	x.info.Config.Image = "local:tag"
 	x.info.Image = "sha256:" + strings.Repeat("b", 64)
-	x.info.Config.Labels = map[string]string{compose + "image": x.info.Image}
+	x.info.Config.Labels = map[string]string{compose + "image": x.info.Image, compose + "container-number": "1"}
 	x.file = &projectFile{before: []byte("services: {db: {image: 'local:tag'}}")}
 	if !x.literalService() {
 		t.Fatal("static service")
@@ -190,31 +190,36 @@ func TestComposeLiteralIdentity(t *testing.T) {
 	}
 }
 
-func TestComposeScope(t *testing.T) {
-	x := change{DockerOperation: DockerOperation{YAML: "edit"}}
-	x.name, x.service, x.Name, x.info.Config.Image = "demo", "db", "demo-db-1", "lab:local"
-	const current = `{"name":"demo","services":{"db":{"image":"lab:local","command":["sleep","10"]},"web":{"image":"web"}}}`
-	before := x.projectScope([]byte(current))
-	if before == nil || !reflect.DeepEqual(before, x.projectScope([]byte(strings.Replace(current, "10", "20", 1)))) {
-		t.Fatal("target edit")
+func TestComposeFiles(t *testing.T) {
+	first := projectFixture(t)
+	dir := filepath.Dir(first.path)
+	second := filepath.Join(dir, "override file.yml")
+	if err := os.WriteFile(second, []byte("override"), 0644); err != nil {
+		t.Fatal(err)
 	}
-	for _, field := range []string{
-		`"env_file":["extra.env"]`, `"privileged":true`, `"network_mode":"host"`, `"cap_add":["NET_ADMIN"]`,
-	} {
-		if !reflect.DeepEqual(before, x.projectScope([]byte(strings.Replace(current, `"command"`, field+`,"command"`, 1)))) {
-			t.Fatal("target option blocked", field)
+	source := func(index int) *change {
+		x := &change{DockerOperation: DockerOperation{File: index}}
+		x.dir, x.paths = dir, first.path+","+second
+		if !x.sources() {
+			t.Fatal("file set")
 		}
+		return x
 	}
-	for _, modified := range []string{
-		strings.Replace(current, `"web"}`, `"other"}`, 1),
-		strings.Replace(current, "lab:local", "other", 1),
-		strings.Replace(current, `"command"`, `"scale":2,"command"`, 1),
-		strings.Replace(current, `"command"`, `"volumes":[{"type":"volume","target":"/data"}],"command"`, 1),
-		strings.Replace(current, `"command"`, `"container_name":"other","command"`, 1),
-	} {
-		if reflect.DeepEqual(before, x.projectScope([]byte(modified))) {
-			t.Fatal("unverified service change")
-		}
+	x := source(1)
+	want := []string{"-f", first.path, "-f", "-"}
+	args := x.arguments([]byte("override"))
+	if !reflect.DeepEqual(args[len(args)-4:], want) || x.file.path != second || x.revision == source(0).revision {
+		t.Fatal("selector or precedence")
+	}
+	args = x.arguments(nil)
+	if args[len(args)-1] != second {
+		t.Fatal("apply must use installed files")
+	}
+	if err := os.WriteFile(first.path, []byte("changed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if x.intact(false) || source(1).revision == x.revision {
+		t.Fatal("sibling conflict")
 	}
 }
 

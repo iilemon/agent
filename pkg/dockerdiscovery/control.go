@@ -22,6 +22,7 @@ import (
 const MaxControl = 400 << 10
 
 type DockerOperation struct {
+	File     int    `json:"file,omitempty"`
 	YAML     string `json:"yaml,omitempty"`
 	Revision string `json:"revision,omitempty"`
 	ID       string `json:"id"`
@@ -38,15 +39,17 @@ type DockerRequest struct {
 	Expires int64
 }
 type DockerReply struct {
-	YAML     string `json:"yaml,omitempty"`
-	Revision string `json:"revision,omitempty"`
-	Request  string `json:"request,omitempty"`
-	Code     string `json:"code"`
-	Token    string `json:"token,omitempty"`
-	Before   string `json:"before,omitempty"`
-	After    string `json:"after,omitempty"`
-	Compose  bool   `json:"compose,omitempty"`
-	Reason   string `json:"reason,omitempty"`
+	Files    []string `json:"files,omitempty"`
+	Replicas int      `json:"replicas,omitempty"`
+	YAML     string   `json:"yaml,omitempty"`
+	Revision string   `json:"revision,omitempty"`
+	Request  string   `json:"request,omitempty"`
+	Code     string   `json:"code"`
+	Token    string   `json:"token,omitempty"`
+	Before   string   `json:"before,omitempty"`
+	After    string   `json:"after,omitempty"`
+	Compose  bool     `json:"compose,omitempty"`
+	Reason   string   `json:"reason,omitempty"`
 }
 
 // The sole pending preview is scoped to a task stream. A different preview
@@ -176,10 +179,10 @@ func (c *Controller) Handle(ctx context.Context, socket, raw string, allowed fun
 	c.plan = nil
 	token := in.Token
 	if in.Action == "compose" {
-		if in.Value != "" || in.Old != 0 || len(in.YAML) > 65536 || ((in.YAML != "" || in.Revision != "" || token != "") && (!validID(in.Revision) || in.YAML == "")) {
+		if in.File < 0 || in.File >= 64 || in.Value != "" || in.Old != 0 || len(in.YAML) > 65536 || ((in.YAML != "" || in.Revision != "" || token != "") && (!validID(in.Revision) || in.YAML == "")) {
 			return done()
 		}
-	} else if in.Revision != "" || in.YAML != "" || token != "" && in.Action == "delete" && in.Confirm != in.Name {
+	} else if in.File != 0 || in.Revision != "" || in.YAML != "" || token != "" && in.Action == "delete" && in.Confirm != in.Name {
 		return done()
 	}
 	in.Confirm = ""
@@ -218,6 +221,7 @@ func (c *Controller) Handle(ctx context.Context, socket, raw string, allowed fun
 		return done()
 	}
 	if in.Action == "compose" && in.YAML == "" {
+		reply.Files, reply.Replicas = x.names, x.replicas
 		reply.Code, reply.YAML, reply.Revision, reply.Compose = "source", string(x.beforeYAML), x.revision, true
 		return done()
 	}
@@ -230,6 +234,7 @@ func (c *Controller) Handle(ctx context.Context, socket, raw string, allowed fun
 		}
 		in.Token = hex.EncodeToString(b[:])
 		c.plan = &proposal{operation: operation, token: in.Token, until: time.Now().Add(30 * time.Second), digest: fingerprint}
+		reply.Replicas = x.replicas
 		reply.Code, reply.Token, reply.Before, reply.After, reply.Compose = "preview", in.Token, x.before, x.after, x.compose
 		return done()
 	}

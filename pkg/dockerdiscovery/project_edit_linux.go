@@ -3,12 +3,13 @@ package dockerdiscovery
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"crypto/sha256"
+	"fmt"
 	"io"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -20,22 +21,32 @@ import (
 const compose = "com.docker.compose."
 
 type projectOperation struct {
-	socket, revision, resolved string
-	beforeYAML                 []byte
-	conflict                   bool
-	file                       *projectFile
-	docker, dir, name, service string
+	socket, revision, resolved        string
+	beforeYAML                        []byte
+	conflict                          bool
+	file                              *projectFile
+	files                             []*projectFile
+	names, ids                        []string
+	replicas                          int
+	docker, dir, name, service, paths string
 }
 
-// Never pass a command, a path or environment from a dashboard request.
-// Validate via stdin in the original working directory. Only up uses the
-// installed file, preserving Compose's own config_files label.
-func (p *projectOperation) run(ctx context.Context, input []byte, args ...string) ([]byte, bool) {
-	file := p.file.path
-	if input != nil {
-		file = "-"
+// Keep the original project directory and file precedence. Only the selected
+// source comes from stdin during validation; deployment always uses disk.
+func (p *projectOperation) arguments(input []byte) []string {
+	args := []string{"--host", "unix://" + p.socket, "compose", "--project-directory", p.dir, "-p", p.name}
+	for _, f := range p.files {
+		path := f.path
+		if input != nil && f == p.file {
+			path = "-"
+		}
+		args = append(args, "-f", path)
 	}
-	fixed := []string{"--host", "unix://" + p.socket, "compose", "--project-directory", p.dir, "-p", p.name, "-f", file}
+	return args
+}
+
+func (p *projectOperation) run(ctx context.Context, input []byte, args ...string) ([]byte, bool) {
+	fixed := p.arguments(input)
 	cmd := exec.CommandContext(ctx, p.docker, append(fixed, args...)...)
 	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/nonexistent", "DOCKER_CONFIG=/nonexistent", "COMPOSE_REMOVE_ORPHANS=0", "COMPOSE_MENU=0", "COMPOSE_PROFILES=", "COMPOSE_BAKE=false", "COMPOSE_EXPERIMENTAL_GIT_REMOTE=false", "COMPOSE_EXPERIMENTAL_OCI_REMOTE=false"}
 	cmd.Dir = p.dir
@@ -64,249 +75,208 @@ func (p *projectOperation) hash(ctx context.Context, data []byte) string {
 	return hash
 }
 
-// Compare the CLI's resolved project (including inactive profiles) excluding
-// the selected service. Never install or return the rendered representation.
-func (x *change) model(ctx context.Context, data []byte) map[string]any {
-	out, ok := x.run(ctx, data, "--profile", "*", "config", "--no-env-resolution", "--format", "json")
-	if !ok {
-		return nil
-	}
-	return x.projectScope(out)
-}
-
-func (x *change) projectScope(out []byte) map[string]any {
-	var model map[string]any
-	decoder := json.NewDecoder(bytes.NewReader(out))
-	decoder.UseNumber()
-	if decoder.Decode(&model) != nil || model["name"] != x.name {
-		return nil
-	}
-	services, _ := model["services"].(map[string]any)
-	target, _ := services[x.service].(map[string]any)
-	if !x.sameService(target) {
-		return nil
-	}
-	if x.YAML == "" {
-		return model
-	}
-	// Keep rollback tied to one instance and the same persistent volumes.
-	// Other service options are the command administrator's responsibility.
-	deploy, _ := target["deploy"].(map[string]any)
-	if target["build"] != nil || target["provider"] != nil || !singleInstance(target["scale"]) ||
-		!singleInstance(deploy["replicas"]) || deploy["mode"] == "global" {
-		return nil
-	}
-	volumes := map[string]any{}
-	mounts, _ := target["volumes"].([]any)
-	for _, m := range mounts {
-		mount, _ := m.(map[string]any)
-		if mount["type"] == "volume" {
-			dst, _ := mount["target"].(string)
-			if dst == "" {
-				return nil
-			}
-			volumes[dst] = mount["source"]
-		}
-	}
-	services[x.service] = volumes
-	return model
-}
-
-func singleInstance(n any) bool {
-	return n == nil || n == json.Number("1")
-}
-
-func (x *change) sameService(target map[string]any) bool {
-	name := target["container_name"]
-	if name == nil {
-		name = x.name + "-" + x.service + "-1"
-	}
-	return name == x.Name && x.info.Config.Image != "" && target["image"] == x.info.Config.Image
-}
-
-// A literal identity lets reads work without rendering the entire project.
-// Never interpolate, regenerate YAML or use this check for deployment.
+// Without Compose only a literal service in one file can be verified.
+// Never interpolate or use this fallback for writes.
 func (x *change) literalService() bool {
+	l := x.info.Config.Labels
 	var doc map[string]any
-	if x.info.Config.Labels[compose+"image"] != x.info.Image || !strings.HasPrefix(x.info.Image, "sha256:") ||
+	if l[compose+"image"] != x.info.Image || !strings.HasPrefix(x.info.Image, "sha256:") ||
 		!validID(x.info.Image[7:]) || yaml.UnmarshalStrict(x.file.before, &doc) != nil {
 		return false
 	}
 	services, _ := doc["services"].(map[string]any)
 	target, _ := services[x.service].(map[string]any)
-	return x.sameService(target)
+	name, _ := target["container_name"].(string)
+	if name == "" {
+		name = x.name + "-" + x.service + "-" + l[compose+"container-number"]
+	}
+	return name == x.Name && x.info.Config.Image != "" && target["image"] == x.info.Config.Image
 }
 
-// Require a unique Engine object with matching project identity. A second
-// instance or a reused project name in another directory is ambiguous.
-func (p *projectOperation) current(e engine) string {
+// Use the real service members, including stopped replicas. Exclude one-offs.
+// Ambiguous projects or duplicate replica numbers may indicate an in-flight
+// replacement. Do not edit while the service membership is changing.
+func (p *projectOperation) members(e engine, hash string) []string {
 	var rows []struct {
 		ID     string
 		Labels map[string]string
 	}
 	if !e.call("GET", "/containers/json?all=1", nil, &rows) {
-		return ""
+		return nil
 	}
-	id := ""
+	seen := map[string]bool{}
+	var ids []string
 	for _, r := range rows {
 		l := r.Labels
-		if l[compose+"project"] != p.name {
+		if l[compose+"project"] != p.name || strings.EqualFold(l[compose+"oneoff"], "true") {
 			continue
 		}
-		if l[compose+"project.config_files"] != p.file.path || l[compose+"project.working_dir"] != p.dir {
-			return ""
+		if l[compose+"project.config_files"] != p.paths || l[compose+"project.working_dir"] != p.dir {
+			return nil
 		}
-		if l[compose+"service"] == p.service {
-			if id != "" || !validID(r.ID) || l[compose+"container-number"] != "1" || !strings.EqualFold(l[compose+"oneoff"], "false") {
-				return ""
-			}
-			id = r.ID
+		if l[compose+"service"] != p.service {
+			continue
+		}
+		n := l[compose+"container-number"]
+		number, err := strconv.Atoi(n)
+		if err != nil || number < 1 || seen[n] || !validID(r.ID) || l[compose+"config-hash"] != hash {
+			return nil
+		}
+		seen[n] = true
+		ids = append(ids, r.ID)
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// Revision binds the selector, the whole ordered input set, and all replicas.
+// The dashboard can only send an index, never a path or command.
+func (x *change) sources() bool {
+	paths := strings.SplitN(x.paths, ",", 65)
+	if x.File < 0 || x.File >= len(paths) || len(paths) > 64 || !filepath.IsAbs(x.dir) || filepath.Clean(x.dir) != x.dir || x.dir != filepath.Dir(paths[0]) {
+		return false
+	}
+	h := sha256.New()
+	fmt.Fprint(h, x.File, x.ids)
+	for i, path := range paths {
+		if slices.Contains(paths[:i], path) {
+			return false
+		}
+		f := openProject(path, i != x.File || x.YAML == "")
+		if f == nil || !utf8.Valid(f.before) {
+			return false
+		}
+		if i == x.File {
+			x.file = f
+		}
+		x.files = append(x.files, f)
+		x.names = append(x.names, filepath.Base(path))
+		io.WriteString(h, f.revision())
+	}
+	x.revision = fmt.Sprintf("%x", h.Sum(nil))
+	return true
+}
+
+func (p *projectOperation) intact(applied bool) bool {
+	for _, f := range p.files {
+		data := f.before
+		if f == p.file && applied {
+			data = f.after
+		}
+		if !f.matches(data) {
+			return false
 		}
 	}
-	return id
+	return true
 }
 
 func (x *change) project(e engine) bool {
 	l := x.info.Config.Labels
 	x.name, x.service = l[compose+"project"], l[compose+"service"]
-	path := l[compose+"project.config_files"]
-	x.dir = l[compose+"project.working_dir"]
+	x.paths, x.dir = l[compose+"project.config_files"], l[compose+"project.working_dir"]
+	old := l[compose+"config-hash"]
 	x.reason = "compose_labels"
-	if !projectName.MatchString(x.name) || !namePattern.MatchString(x.service) || l[compose+"container-number"] != "1" ||
-		!strings.EqualFold(l[compose+"oneoff"], "false") || !validID(l[compose+"config-hash"]) || path == "" || x.dir == "" {
+	if !projectName.MatchString(x.name) || !namePattern.MatchString(x.service) || !strings.EqualFold(l[compose+"oneoff"], "false") || !validID(old) || x.paths == "" || x.dir == "" {
 		return false
 	}
-	if strings.Contains(path, ",") {
-		x.reason = "compose_multiple"
-		return false
-	}
-	x.reason = "compose_path"
-	if x.dir != filepath.Dir(path) || !localProjectPath(path) {
-		return false
-	}
-	x.file = &projectFile{path: path}
 	x.reason = "compose_mismatch"
-	if x.current(e) != x.ID || !e.allowed() {
+	x.ids = x.members(e, old)
+	x.replicas = len(x.ids)
+	if !slices.Contains(x.ids, x.ID) || !e.allowed() {
 		return false
 	}
 	x.reason = "compose_path"
-	x.file = openProject(path, x.YAML == "")
-	if x.file == nil || !utf8.Valid(x.file.before) {
+	if !x.sources() {
 		return false
 	}
-	f := x.file
-	x.revision = f.revision()
 	if x.Revision != "" && x.revision != x.Revision {
 		x.conflict = true
 		return false
 	}
-	x.reason = "compose_cli"
 	for _, bin := range []string{"/usr/bin/docker", "/usr/local/bin/docker"} {
 		if _, err := exec.LookPath(bin); err == nil {
 			x.docker = bin
 			break
 		}
 	}
+	x.beforeYAML = x.file.before
 	var hash string
 	if x.docker != "" {
-		hash = x.hash(e.ctx, f.before)
+		hash = x.hash(e.ctx, x.beforeYAML)
 	}
-	if hash != "" {
-		x.reason = "compose_mismatch"
-		if hash != l[compose+"config-hash"] {
-			return false
-		}
+	x.reason = "compose_cli"
+	if hash == "" {
+		return x.YAML == "" && len(x.files) == 1 && x.literalService() && x.intact(false)
+	}
+	x.reason = "compose_mismatch"
+	if hash != old {
+		return false
 	}
 	if x.YAML == "" {
-		x.beforeYAML = f.before
-		return (x.literalService() || hash != "" && x.model(e.ctx, f.before) != nil) && f.matches(f.before)
-	}
-	if hash == "" {
-		return false
-	}
-	if !healthy(x.info) {
-		x.reason = "compose_unsafe"
-		return false
-	}
-	var image struct {
-		ID                    string
-		RepoTags, RepoDigests []string
-	}
-	if !strings.HasPrefix(x.info.Image, "sha256:") || !validID(strings.TrimPrefix(x.info.Image, "sha256:")) ||
-		!e.call("GET", "/images/"+x.info.Image+"/json", nil, &image) || image.ID != x.info.Image ||
-		!slices.Contains(append(image.RepoTags, image.RepoDigests...), x.info.Config.Image) {
-		return false
-	}
-	before := x.model(e.ctx, f.before)
-	if before == nil {
-		return false
+		return x.intact(false)
 	}
 	x.reason = "compose_yaml"
-	f.after = []byte(x.YAML)
-	if bytes.Equal(f.after, f.before) {
+	x.file.after = []byte(x.YAML)
+	if bytes.Equal(x.beforeYAML, x.file.after) {
 		return false
 	}
-	if _, ok := x.run(e.ctx, f.after, "config", "-q"); !ok {
+	if _, ok := x.run(e.ctx, x.file.after, "config", "-q"); !ok {
 		return false
 	}
-	x.reason = "compose_unsafe"
-	if !reflect.DeepEqual(before, x.model(e.ctx, f.after)) {
-		return false
-	}
-	x.resolved = x.hash(e.ctx, f.after)
+	x.resolved = x.hash(e.ctx, x.file.after)
 	x.after = "running"
-	return x.resolved != "" && f.matches(f.before)
+	return x.resolved != "" && x.intact(false)
 }
 
-func (p *projectOperation) up(e engine) bool {
+func (p *projectOperation) up(e engine, hash string) bool {
 	if !e.allowed() {
 		return false
 	}
-	_, ok := p.run(e.ctx, nil, "up", "-d", "--no-deps", "--no-build", "--pull", "never", "--", p.service)
-	return ok
-}
-
-func (x *change) observe(e engine, hash string) (string, verification) {
-	id := x.current(e)
-	r, _, ok := e.inspect(id)
-	if !ok || r.Name != "/"+x.Name || r.Image != x.info.Image || r.Config.Labels[compose+"config-hash"] != hash {
-		return "", pending
+	// A previous --scale is not necessarily present in the file. Never shrink
+	// the service to its default just because an administrator changed a field.
+	_, ok := p.run(e.ctx, nil, "up", "-d", "--no-deps", "--no-build", "--pull", "never",
+		"--scale", p.service+"="+strconv.Itoa(p.replicas), "--wait", "--", p.service)
+	if !ok {
+		return false
 	}
-	return id, e.verify(id, x.Name, true, nil)
+	// Catch immediately exiting processes even for services with no healthcheck.
+	select {
+	case <-time.After(250 * time.Millisecond):
+	case <-e.ctx.Done():
+		return false
+	}
+	ids := p.members(e, hash)
+	if len(ids) != p.replicas {
+		return false
+	}
+	for _, id := range ids {
+		r, _, ok := e.inspect(id)
+		if !ok || !healthy(r) {
+			return false
+		}
+	}
+	return true
 }
 
 func (x *change) deploy(e, recovery engine) string {
-	f := x.file
-	defer f.release()
-	if x.current(e) != x.ID || !e.allowed() || !f.swap(false) {
+	p := &x.projectOperation
+	old := x.info.Config.Labels[compose+"config-hash"]
+	defer p.file.release()
+	if !slices.Equal(p.ids, p.members(e, old)) || !e.allowed() || !p.intact(false) || !p.file.swap(false) {
 		return "conflict"
 	}
-	if !f.matches(f.after) {
+	if !p.intact(true) {
 		return "uncertain"
 	}
-	ok := x.up(e)
-	if e.ctx.Err() != nil || !f.matches(f.after) {
+	ok := p.up(e, p.resolved)
+	if e.ctx.Err() != nil || !p.intact(true) {
 		return "uncertain"
 	}
-	old := x.info.Config.Labels[compose+"config-hash"]
-	id, status := x.observe(e, x.resolved)
-	if ok && status == verified && f.matches(f.after) {
+	if ok {
 		return "done"
 	}
-	// A lost reply or a still-starting replacement is not a failed deployment.
-	// Restore only if the old instance survived intact or a known replacement
-	// failed health checks. Never retry the submitted configuration.
-	if !ok && id == "" {
-		id, status = x.observe(recovery, old)
-		if id == x.ID && status == verified && f.swap(true) && f.matches(f.before) {
-			return "reverted"
-		}
-	}
-	if status == failed && id != "" && id != x.ID && x.current(recovery) == id && recovery.allowed() &&
-		f.swap(true) && f.matches(f.before) && x.up(recovery) {
-		if _, status = x.observe(recovery, old); status == verified && f.matches(f.before) {
-			return "reverted"
-		}
+	if recovery.allowed() && p.file.swap(true) && p.intact(false) && p.up(recovery, old) && p.intact(false) {
+		return "reverted"
 	}
 	return "uncertain"
 }

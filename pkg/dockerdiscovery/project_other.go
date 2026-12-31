@@ -3,6 +3,8 @@
 package dockerdiscovery
 
 type projectOperation struct {
+	names                      []string
+	replicas                   int
 	socket, revision, resolved string
 	beforeYAML                 []byte
 	conflict                   bool
