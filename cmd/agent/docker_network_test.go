@@ -18,7 +18,7 @@ func TestDockerNetworkPatch(t *testing.T) {
 	if !strings.Contains(sample(), `"u":`) {
 		t.Fatal("lost mode")
 	}
-	r.Ports = `[{"PrivatePort":80,"Type":"tcp"}]`
+	r.Ports = `[{"d":80,"y":"tcp"}]`
 	if !strings.Contains(sample(), `"d":80`) {
 		t.Fatal("lost ports")
 	}
@@ -28,7 +28,7 @@ func TestDockerNetworkPatch(t *testing.T) {
 	}
 	rows := make([]dockerdiscovery.Container, 512)
 	for i := range rows {
-		rows[i].Ports = dockerdiscovery.Ports("[" + strings.Repeat(`{"PrivatePort":80,"Type":"tcp"},`, 63) + `{"PrivatePort":81,"Type":"tcp"}]`)
+		rows[i].Ports = dockerdiscovery.Ports("[" + strings.Repeat(`{"d":80,"y":"tcp"},`, 63) + `{"d":81,"y":"tcp"}]`)
 	}
 	frame := s.sample(rows, time.Now(), true)
 	if !frame.Successful || len(frame.Data) > 512<<10 || !strings.Contains(frame.Data, `"limit"`) {

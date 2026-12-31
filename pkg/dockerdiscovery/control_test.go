@@ -16,7 +16,7 @@ func TestControlAdmission(t *testing.T) {
 	socket := startSocket(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" {
 			writes.Add(1)
-		running.Store(r.Method == "POST")
+			running.Store(r.Method == "POST")
 			w.WriteHeader(204)
 			return
 		}
