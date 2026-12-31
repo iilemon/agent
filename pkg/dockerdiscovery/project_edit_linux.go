@@ -2,11 +2,13 @@ package dockerdiscovery
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -26,7 +28,8 @@ type projectOperation struct {
 	file                              *projectFile
 	files                             []*projectFile
 	names                             []string
-	originalReplicas                  []replica
+	originalReplicas                  replicas
+	overrideScale                     int
 	replicas                          int
 	docker, dir, name, service, paths string
 }
@@ -67,6 +70,9 @@ func (p *projectOperation) run(ctx context.Context, input []byte, args ...string
 }
 
 func (p *projectOperation) hash(ctx context.Context, data []byte) string {
+	if p.docker == "" {
+		return ""
+	}
 	out, ok := p.run(ctx, data, "config", "--hash", p.service)
 	service, hash, _ := strings.Cut(strings.TrimSpace(string(out)), " ")
 	if !ok || service != p.service || !validID(hash) {
@@ -92,21 +98,19 @@ func (p *projectOperation) targetCount(ctx context.Context) int {
 	if !ok {
 		return 0
 	}
-	if service.Scale != nil {
-		return *service.Scale
+	if count := cmp.Or(service.Scale, service.Deploy.Replicas); count != nil {
+		return *count
 	}
-	if service.Deploy.Replicas != nil {
-		return *service.Deploy.Replicas
-	}
-	return len(p.originalReplicas)
+	p.overrideScale = len(p.originalReplicas)
+	return p.overrideScale
 }
 
-type replica struct{ id, state string }
+type replicas map[string]string // Engine ID to state, including stopped replicas.
 
 // Use the real service members, including stopped replicas. Exclude one-offs.
 // Ambiguous projects or duplicate replica numbers may indicate an in-flight
 // replacement. Do not edit while the service membership is changing.
-func (p *projectOperation) members(e engine, hash string) []replica {
+func (p *projectOperation) members(e engine, hash string) replicas {
 	var rows []struct {
 		ID, State string
 		Labels    map[string]string
@@ -115,7 +119,7 @@ func (p *projectOperation) members(e engine, hash string) []replica {
 		return nil
 	}
 	seen := map[string]bool{}
-	var ids []replica
+	ids := replicas{}
 	for _, r := range rows {
 		l := r.Labels
 		if l[compose+"project"] != p.name || strings.EqualFold(l[compose+"oneoff"], "true") {
@@ -129,13 +133,13 @@ func (p *projectOperation) members(e engine, hash string) []replica {
 		}
 		n := l[compose+"container-number"]
 		number, err := strconv.Atoi(n)
-		if err != nil || number < 1 || seen[n] || !validID(r.ID) || l[compose+"config-hash"] != hash {
+		_, duplicate := ids[r.ID]
+		if err != nil || number < 1 || seen[n] || duplicate || !validID(r.ID) || l[compose+"config-hash"] != hash {
 			return nil
 		}
 		seen[n] = true
-		ids = append(ids, replica{r.ID, r.State})
+		ids[r.ID] = r.State
 	}
-	slices.SortFunc(ids, func(a, b replica) int { return strings.Compare(a.id, b.id) })
 	return ids
 }
 
@@ -199,7 +203,7 @@ func (x *change) project(e engine) bool {
 	x.reason = "compose_mismatch"
 	x.originalReplicas = x.members(e, old)
 	x.replicas = len(x.originalReplicas)
-	if !slices.ContainsFunc(x.originalReplicas, func(r replica) bool { return r.id == x.ID }) || !e.allowed() {
+	if _, member := x.originalReplicas[x.ID]; !member || !e.allowed() {
 		return false
 	}
 	x.reason = "compose_path"
@@ -217,11 +221,8 @@ func (x *change) project(e engine) bool {
 		}
 	}
 	x.beforeYAML = x.file.before
-	var hash string
-	if x.docker != "" {
-		hash = x.hash(e.ctx, x.beforeYAML)
-	}
 	x.reason = "compose_cli"
+	hash := x.hash(e.ctx, x.beforeYAML)
 	if hash == "" {
 		return false
 	}
@@ -250,9 +251,11 @@ func (p *projectOperation) up(e engine, count int) bool {
 	if !e.allowed() {
 		return false
 	}
-	// Apply the exact replica count shown in the preview.
-	_, ok := p.run(e.ctx, nil, "up", "-d", "--no-deps", "--no-build", "--pull", "never",
-		"--scale", p.service+"="+strconv.Itoa(count), "--wait", "--", p.service)
+	args := []string{"up", "-d", "--no-deps", "--no-build", "--pull", "never", "--wait"}
+	if count > 0 {
+		args = append(args, "--scale", p.service+"="+strconv.Itoa(count))
+	}
+	_, ok := p.run(e.ctx, nil, append(args, "--", p.service)...)
 	// A service without a healthcheck may exit just after Compose returns.
 	if ok {
 		select {
@@ -264,43 +267,46 @@ func (p *projectOperation) up(e engine, count int) bool {
 	return ok
 }
 
-func allRunning(rows []replica) bool {
-	return !slices.ContainsFunc(rows, func(r replica) bool { return r.state != "running" })
+func (rows replicas) running(count int) bool {
+	for _, state := range rows {
+		if state != "running" {
+			return false
+		}
+	}
+	return len(rows) == count
 }
 
 func (x *change) deploy(e, recovery engine) string {
 	p := &x.projectOperation
 	old := x.info.Config.Labels[compose+"config-hash"]
 	defer p.file.release()
-	if !slices.Equal(p.originalReplicas, p.members(e, old)) || !e.allowed() || !p.intact(false) || !p.file.swap(false) {
+	if !maps.Equal(p.originalReplicas, p.members(e, old)) || !e.allowed() || !p.intact(false) || !p.file.swap(false) {
 		return "conflict"
 	}
 	if !p.intact(true) {
 		return "uncertain"
 	}
-	ok := p.up(e, p.replicas)
+	ok := p.up(e, p.overrideScale)
 	rows := p.members(e, p.resolved)
 	if e.ctx.Err() != nil || !p.intact(true) {
 		return "uncertain"
 	}
-	if ok && len(rows) == p.replicas && allRunning(rows) {
+	if ok && rows.running(p.replicas) {
 		return "done"
 	}
 
 	// Never reapply on an ambiguous engine result or a partially replaced
 	// service. If no instance changed, only restore the selected file.
-	unchanged := slices.Equal(p.originalReplicas, p.members(recovery, old))
+	unchanged := maps.Equal(p.originalReplicas, p.members(recovery, old))
 	if (!unchanged && len(rows) != p.replicas) || !recovery.allowed() || !p.file.swap(true) || !p.intact(false) {
 		return "uncertain"
 	}
 	if unchanged {
 		return "reverted"
 	}
-	if allRunning(p.originalReplicas) && p.up(recovery, len(p.originalReplicas)) {
-		restored := p.members(recovery, old)
-		if len(restored) == len(p.originalReplicas) && allRunning(restored) && p.intact(false) {
-			return "reverted"
-		}
+	count := len(p.originalReplicas)
+	if p.originalReplicas.running(count) && p.up(recovery, count) && p.members(recovery, old).running(count) && p.intact(false) {
+		return "reverted"
 	}
 	return "uncertain"
 }

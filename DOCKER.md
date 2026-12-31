@@ -20,9 +20,9 @@ source reads. Only authorized administrators with a protected Agent connection
 (verified TLS or literal loopback) can request actions. YAML additionally needs
 a direct TLS or local loopback request to the Dashboard.
 
-Preview the selected operation and confirm it before the preview expires.
-Start, stop, restart and delete address a single Engine ID. They work independently
-of the Compose plugin. Stops and restarts do not force-kill a slow process.
+Start, stop and restart address one Engine ID directly. Editing and deletion
+require a confirmed preview. Lifecycle operations work without Compose.
+Stops and restarts do not force-kill a slow process.
 Deletion requires an exited container and its name and does not remove volumes.
 Compose may recreate that container later.
 

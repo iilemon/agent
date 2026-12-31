@@ -57,10 +57,9 @@ type DockerReply struct {
 // invalidates it. A process-wide lock also excludes a reconnect during rollback.
 type Controller struct{ plan *proposal }
 type proposal struct {
-	token     string
-	operation [32]byte
-	until     time.Time
-	digest    [32]byte
+	token  string
+	until  time.Time
+	digest [32]byte
 }
 
 var mutation sync.Mutex
@@ -71,13 +70,13 @@ type policy struct {
 	MaximumRetryCount int
 }
 type hostSettings struct {
-	AutoRemove, Privileged, ReadonlyRootfs, PublishAllPorts     bool
-	NetworkMode, PidMode, IpcMode, UTSMode, UsernsMode, Runtime string
-	PortBindings                                                map[string][]binding
-	RestartPolicy                                               policy
-	Binds, CapAdd, VolumesFrom, Links, SecurityOpt              []string
-	Devices, DeviceRequests                                     []json.RawMessage
-	Mounts                                                      []struct{ Source, Target, Type string }
+	AutoRemove, Privileged, ReadonlyRootfs, PublishAllPorts bool
+	NetworkMode, PidMode, IpcMode, UTSMode, Runtime         string
+	PortBindings                                            map[string][]binding
+	RestartPolicy                                           policy
+	Binds, CapAdd, VolumesFrom, Links, SecurityOpt          []string
+	Devices, DeviceRequests                                 []json.RawMessage
+	Mounts                                                  []struct{ Source, Target, Type string }
 }
 type mount struct {
 	Type, Source, Destination, Name string
@@ -152,13 +151,12 @@ func (e engine) request(method, path string, body any, out any) int {
 	}
 	return r.StatusCode
 }
-func (e engine) inspect(id string) (inspection, map[string]json.RawMessage, bool) {
-	var data json.RawMessage
-	var obj inspection
-	var raw map[string]json.RawMessage
-	ok := validID(id) && e.call("GET", "/containers/"+id+"/json", nil, &data) && json.Unmarshal(data, &obj) == nil && obj.ID == id && json.Unmarshal(data, &raw) == nil
-	return obj, raw, ok
+func (e engine) inspect(id string) (inspection, bool) {
+	var r inspection
+	ok := validID(id) && e.call("GET", "/containers/"+id+"/json", nil, &r) && r.ID == id
+	return r, ok
 }
+
 func (c *Controller) Handle(ctx context.Context, socket, raw string, allowed func() bool) string {
 	var in DockerRequest
 	reply := DockerReply{Code: "refused"}
@@ -180,6 +178,10 @@ func (c *Controller) Handle(ctx context.Context, socket, raw string, allowed fun
 	plan := c.plan
 	c.plan = nil
 	token := in.Token
+	direct := in.Action == "start" || in.Action == "stop" || in.Action == "restart"
+	if direct && (token != "" || in.Confirm != "" || in.Old != 0 || in.Value != "") {
+		return done()
+	}
 	if in.Action == "compose" {
 		if in.File < 0 || in.File >= 64 || in.Value != "" || in.Old != 0 || len(in.YAML) > 65536 || ((in.YAML != "" || in.Revision != "" || token != "") && (!validID(in.Revision) || in.YAML == "")) {
 			return done()
@@ -187,12 +189,7 @@ func (c *Controller) Handle(ctx context.Context, socket, raw string, allowed fun
 	} else if in.File != 0 || in.Revision != "" || in.YAML != "" || token != "" && in.Action == "delete" && in.Confirm != in.Name {
 		return done()
 	}
-	in.Confirm = ""
-	in.Token = ""
-	// Persist only a digest of the exact operation, never the user's source.
-	payload, _ := json.Marshal(in.DockerOperation)
-	operation := sha256.Sum256(payload)
-	if token != "" && (plan == nil || plan.operation != operation || plan.token != token || !now.Before(plan.until)) {
+	if token != "" && (plan == nil || plan.token != token || !now.Before(plan.until)) {
 		reply.Code = "conflict"
 		return done()
 	}
@@ -225,20 +222,27 @@ func (c *Controller) Handle(ctx context.Context, socket, raw string, allowed fun
 		reply.Code, reply.YAML, reply.Revision, reply.Compose = "source", string(x.beforeYAML), x.revision, true
 		return done()
 	}
-	spec, _ := json.Marshal([]any{x.info.ID, x.info.Created, x.info.Image, x.info.Name, x.info.State, x.raw["Config"], x.raw["HostConfig"], x.raw["Mounts"], x.info.NetworkSettings, x.resolved, x.replicas})
-	fingerprint := sha256.Sum256(spec)
-	if token == "" {
-		var b [16]byte
-		if _, err := rand.Read(b[:]); err != nil {
+	if !direct {
+		// Bind the operation and inspected state without retaining source text.
+		in.Token, in.Confirm = "", ""
+		spec, _ := json.Marshal([]any{in.DockerOperation, x.info.State, x.info.Image, x.info.Created, x.info.NetworkSettings,
+			x.raw["Config"], x.raw["HostConfig"], x.raw["Mounts"], x.resolved, x.replicas})
+		digest := sha256.Sum256(spec)
+		if token == "" {
+			var b [16]byte
+			rand.Read(b[:])
+			reply.Token = hex.EncodeToString(b[:])
+			c.plan = &proposal{token: reply.Token, until: time.Now().Add(30 * time.Second), digest: digest}
+			reply.Replicas = x.replicas
+			reply.Code, reply.Before, reply.After, reply.Compose = "preview", x.before, x.after, x.compose
 			return done()
 		}
-		in.Token = hex.EncodeToString(b[:])
-		c.plan = &proposal{operation: operation, token: in.Token, until: time.Now().Add(30 * time.Second), digest: fingerprint}
-		reply.Replicas = x.replicas
-		reply.Code, reply.Token, reply.Before, reply.After, reply.Compose = "preview", in.Token, x.before, x.after, x.compose
-		return done()
+		if plan.digest != digest || !time.Now().Before(plan.until) {
+			reply.Code = "conflict"
+			return done()
+		}
 	}
-	if !allowed() || ctx.Err() != nil || !inWindow(in.Expires, time.Now()) || plan.digest != fingerprint || !time.Now().Before(plan.until) {
+	if ctx.Err() != nil || !inWindow(in.Expires, time.Now()) {
 		reply.Code = "conflict"
 		return done()
 	}
@@ -253,8 +257,10 @@ func inWindow(expires int64, now time.Time) bool {
 	return expires > now.Unix() && expires <= now.Unix()+12
 }
 func (x *change) prepare(e engine) bool {
-	r, raw, ok := e.inspect(x.ID)
-	if !ok || r.Name != "/"+x.Name {
+	var data json.RawMessage
+	var r inspection
+	if !validID(x.ID) || !e.call("GET", "/containers/"+x.ID+"/json", nil, &data) ||
+		json.Unmarshal(data, &r) != nil || r.ID != x.ID || r.Name != "/"+x.Name {
 		return false
 	}
 	for k := range r.Config.Labels {
@@ -263,27 +269,25 @@ func (x *change) prepare(e engine) bool {
 		}
 		x.compose = x.compose || strings.HasPrefix(k, "com.docker.compose.")
 	}
-	x.info, x.raw, x.before = r, raw, r.State.Status
+	x.info, x.before = r, r.State.Status
+	h := r.HostConfig
+	running := x.before == "running"
+	if x.Action != "compose" && !running && x.before != "exited" {
+		return false
+	}
+	switch x.Action {
+	case "start":
+		return !running
+	case "stop", "restart":
+		return running && !h.AutoRemove
+	}
+	if json.Unmarshal(data, &x.raw) != nil {
+		return false
+	}
 	if x.Action == "compose" {
 		return x.compose && x.project(e)
 	}
-	if x.before != "running" && x.before != "exited" {
-		return false
-	}
-	h := r.HostConfig
-	running := x.before == "running"
-	// Lifecycle actions always use the exact Engine ID, even without a CLI.
-	switch x.Action {
-	case "start":
-		x.after = "running"
-		return !running
-	case "stop", "restart":
-		x.after = "exited"
-		if x.Action == "restart" {
-			x.after = "running"
-		}
-		return running && !h.AutoRemove
-	case "delete":
+	if x.Action == "delete" {
 		x.after = "removed"
 		return !running
 	}
@@ -292,13 +296,8 @@ func (x *change) prepare(e engine) bool {
 	}
 	switch x.Action {
 	case "policy":
-		switch x.Value {
-		case "no", "always", "unless-stopped", "on-failure":
-		default:
-			return false
-		}
 		x.before = h.RestartPolicy.Name
-		if h.RestartPolicy.MaximumRetryCount != 0 {
+		if h.RestartPolicy.MaximumRetryCount != 0 || !slices.Contains([]string{"no", "always", "unless-stopped", "on-failure"}, x.Value) {
 			return false
 		}
 	case "port":
@@ -406,7 +405,7 @@ func (e engine) verify(id, name string, live bool, want *policy) verification {
 	e.ctx = ctx
 	stable := false
 	for ctx.Err() == nil {
-		r, _, ok := e.inspect(id)
+		r, ok := e.inspect(id)
 		if !ok || r.Name != "/"+name || want != nil && r.HostConfig.RestartPolicy != *want {
 			return pending
 		}
@@ -451,7 +450,7 @@ func (e engine) stop(id, name string) bool {
 }
 
 func (e engine) remove(id, name string) bool {
-	r, _, ok := e.inspect(id)
+	r, ok := e.inspect(id)
 	if !ok || r.Name != "/"+name || r.State.Status != "exited" && r.State.Status != "created" {
 		return false
 	}
@@ -481,16 +480,18 @@ func (x *change) apply(e engine) string {
 	switch x.Action {
 	case "compose":
 		return x.deploy(e, recovery)
+	case "port":
+		return x.replace(e, recovery)
+	case "policy":
+		return x.update(e, recovery, running)
 	case "delete":
 		if e.remove(id, x.Name) {
 			return "done"
 		}
-		return "uncertain"
 	case "stop":
 		if e.stop(id, x.Name) {
 			return "done"
 		}
-		return "uncertain"
 	case "restart", "start":
 		action := x.Action
 		if running {
@@ -507,12 +508,10 @@ func (x *change) apply(e engine) string {
 				return "reverted"
 			}
 		}
-		return "uncertain"
+	default:
+		return "refused"
 	}
-	if x.Action == "port" {
-		return x.replace(e, recovery)
-	}
-	return x.update(e, recovery, running)
+	return "uncertain"
 }
 
 func (x *change) update(e, recovery engine, running bool) string {
@@ -528,7 +527,7 @@ func (x *change) update(e, recovery engine, running bool) string {
 	}
 	// A concurrent policy edit or a lost reply is not permission to
 	// unconditionally overwrite the current value with our preview.
-	r, _, ok := recovery.inspect(x.ID)
+	r, ok := recovery.inspect(x.ID)
 	if !ok || r.Name != "/"+x.Name || r.State.Status != x.info.State.Status {
 		return "uncertain"
 	}
@@ -577,8 +576,10 @@ func (x *change) replace(e, recovery engine) string {
 		if status == 0 {
 			return "uncertain"
 		}
-		created := status >= 200 && status < 300
-		if created && validID(next.ID) && next.ID != x.ID {
+		if status >= 200 && status < 300 {
+			if !validID(next.ID) || next.ID == x.ID {
+				return "uncertain"
+			}
 			if len(next.Warnings) == 0 {
 				status = e.request("POST", "/containers/"+next.ID+"/start", nil, nil)
 				if status == 0 {
@@ -590,35 +591,26 @@ func (x *change) replace(e, recovery engine) string {
 				case pending:
 					return "uncertain"
 				case verified:
-					r, _, ok := e.inspect(next.ID)
-					if !ok || !healthy(r) || !matches(r, x.Name, pins) {
-						return "uncertain"
+					verifiedNext := func(client engine) bool {
+						r, ok := client.inspect(next.ID)
+						return ok && healthy(r) && matches(r, x.Name, pins)
 					}
-					if !e.remove(x.ID, backup) {
-						return "uncertain"
-					}
-					r, _, ok = recovery.inspect(next.ID)
-					if ok && healthy(r) && matches(r, x.Name, pins) {
+					if verifiedNext(e) && e.remove(x.ID, backup) && verifiedNext(recovery) {
 						return "done"
 					}
 					return "uncertain"
 				}
 			}
-			r, _, ok := recovery.inspect(next.ID)
+			r, ok := recovery.inspect(next.ID)
 			if !ok || !matches(r, x.Name, pins) {
 				return "uncertain"
 			}
-			if r.State.Status == "running" && !recovery.stop(next.ID, x.Name) {
+			if r.State.Status == "running" && !recovery.stop(next.ID, x.Name) || !recovery.remove(next.ID, x.Name) {
 				return "uncertain"
 			}
-			if !recovery.remove(next.ID, x.Name) {
-				return "uncertain"
-			}
-		} else if created {
-			return "uncertain"
 		}
 	}
-	r, _, ok := recovery.inspect(x.ID)
+	r, ok := recovery.inspect(x.ID)
 	if !ok || r.State.Status != "exited" {
 		return "uncertain"
 	}
@@ -630,7 +622,7 @@ func (x *change) replace(e, recovery engine) string {
 		return "uncertain"
 	}
 	if recovery.action(x.ID, "start") && recovery.verify(x.ID, x.Name, true, nil) == verified {
-		r, _, ok = recovery.inspect(x.ID)
+		r, ok = recovery.inspect(x.ID)
 		if ok && healthy(r) && matches(r, x.Name, x.info.HostConfig.PortBindings) {
 			return "reverted"
 		}

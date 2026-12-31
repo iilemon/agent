@@ -2,6 +2,7 @@ package dockerdiscovery
 
 import (
 	"encoding/json"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -129,7 +130,7 @@ func TestComposeAdmission(t *testing.T) {
 	op := DockerOperation{ID: id, Name: "demo-db-1", Action: "compose", YAML: "test"}
 	original := change{DockerOperation: op}
 	original.paths, original.dir = f.path, filepath.Dir(f.path)
-	original.originalReplicas = []replica{{id: id}}
+	original.originalReplicas = replicas{id: ""}
 	if !original.sources() {
 		t.Fatal("missing original revision")
 	}
@@ -154,14 +155,11 @@ func TestComposeAdmission(t *testing.T) {
 	rows = append(rows, rows[0])
 	reject("compose_mismatch")
 	rows = rows[:1]
-	sibling := map[string]string{}
-	for k, v := range labels {
-		sibling[k] = v
-	}
+	sibling := maps.Clone(labels)
 	sibling[compose+"container-number"] = "2"
 	rows = append(rows, map[string]any{"Id": strings.Repeat("b", 64), "Labels": sibling, "State": "exited"})
 	p := projectOperation{name: "demo", service: "db", dir: filepath.Dir(f.path), paths: f.path}
-	if list := p.members(e, labels[compose+"config-hash"]); len(list) != 2 || list[1].state != "exited" {
+	if list := p.members(e, labels[compose+"config-hash"]); len(list) != 2 || list[strings.Repeat("b", 64)] != "exited" {
 		t.Fatal("stopped replica missing")
 	}
 	rows = rows[:1]

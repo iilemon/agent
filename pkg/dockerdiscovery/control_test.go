@@ -12,10 +12,11 @@ import (
 func TestControlAdmission(t *testing.T) {
 	id := strings.Repeat("a", 64)
 	var writes atomic.Int32
-	var drift atomic.Bool
+	var drift, running atomic.Bool
 	socket := startSocket(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" {
 			writes.Add(1)
+		running.Store(r.Method == "POST")
 			w.WriteHeader(204)
 			return
 		}
@@ -23,7 +24,11 @@ func TestControlAdmission(t *testing.T) {
 		if drift.Load() {
 			name = "/different"
 		}
-		json.NewEncoder(w).Encode(map[string]any{"Id": id, "Name": name, "State": map[string]string{"Status": "exited"}, "Config": map[string]any{"Env": []string{"PRIVATE"}}})
+		state := "exited"
+		if running.Load() {
+			state = "running"
+		}
+		json.NewEncoder(w).Encode(map[string]any{"Id": id, "Name": name, "State": map[string]string{"Status": state}, "Config": map[string]any{"Env": []string{"PRIVATE"}}})
 	}))
 	var c Controller
 	q := DockerRequest{DockerOperation: DockerOperation{ID: id, Name: "example", Action: "delete"}, Request: strings.Repeat("b", 32), Expires: time.Now().Unix() + 7}
@@ -55,8 +60,14 @@ func TestControlAdmission(t *testing.T) {
 	q.Confirm = q.Name
 	send(true, "done")
 	send(true, "conflict")
-	if writes.Load() != 1 {
-		t.Fatal("replay")
+	q.Action, q.Confirm = "start", ""
+	send(true, "refused")
+	q.Token = ""
+	send(false, "refused")
+	send(true, "done")
+	send(true, "refused")
+	if writes.Load() != 2 {
+		t.Fatal("unexpected write count")
 	}
 }
 
