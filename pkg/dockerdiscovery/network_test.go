@@ -1,7 +1,6 @@
 package dockerdiscovery
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -30,17 +29,5 @@ func TestDockerNetwork(t *testing.T) {
 	}
 	if mode("container:") != "" || mode("/private") != "" {
 		t.Fatal("invalid network")
-	}
-	var v summary
-	v.Ports = json.RawMessage(ports)
-	v.HostConfig.NetworkMode = "container:worker"
-	v.ID = strings.Repeat("a", 64)
-	v.Names[0] = "/demo"
-	v.State = "running"
-	v.Image = "app"
-	data, _ := json.Marshal([]summary{v})
-	list, err := decode(strings.NewReader(string(data)))
-	if err != nil || list[0].Ports != ports || list[0].Mode != "container:worker" {
-		t.Fatalf("proxy round trip: %v", err)
 	}
 }

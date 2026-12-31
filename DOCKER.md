@@ -1,137 +1,62 @@
-# Docker discovery and control on Linux
+# Docker on Linux
 
-Collection requires `nezha-docker-discovery=1`, `nezha-docker-delta=2` and `nezha-docker-keys=1`
-on each connection. Missing, duplicate or unsupported capabilities leave the
-native monitoring and task streams unchanged. Control is negotiated separately.
-With events available, inventory is reconciled every five minutes. If the event
-stream fails the agent polls every 30 seconds until it reconnects. Hiding
-containers in a UI does **not** turn collection off.
+With a compatible Dashboard the Agent reads the local Docker socket, follows
+container events and reports compact JSON changes over the existing task stream.
+It reconciles every five minutes or polls every 30 seconds during an event outage.
+An older Dashboard receives no Docker reports. Hiding the tab does not disable
+collection.
 
-| Local selection, in precedence order | Result |
-| --- | --- |
-| `NDM_DOCKER_PROXY` is set, including an empty value | Only this local Unix path can be used. An empty value disables discovery. No fallback, no control. |
-| `NDM_DOCKER_SOCKET` is set | Use this local Unix path. An empty value disables discovery and control. |
-| Neither is set | Use the Linux default socket if present. |
-
-## Least privilege
-
-Build the optional proxy separately from the agent release, from this source
-tree on Linux with the Go toolchain specified by go.mod.
-
-```sh
-go build -mod=readonly -trimpath -o ./docker-proxy ./cmd/docker-proxy
-go test -mod=readonly ./pkg/dockerdiscovery
-```
-
-Use a dedicated proxy account that alone can access the engine. The account's
-primary group can be a dedicated read group. Give the agent membership in that
-read group only. Keep the agent out of the engine group and remove all other
-access to the raw socket, including any bind mounts. A read-only filesystem
-mount of an engine socket does not prevent writes via its API.
-
-Create a private directory owned by the proxy account and the read group,
-mode 0750, in a trusted directory tree. Start with an unused absolute socket
-path. Example arguments for an isolated lab with pre-provisioned paths follow.
-
-```sh
-./docker-proxy -upstream /run/lab-engine/engine.sock -listen /run/lab-view/read.sock -group
-```
-
-Set only `NDM_DOCKER_PROXY=/run/lab-view/read.sock` on the agent. Omit
-`-group` for an owner-only socket. With `-group`, verify mode 0660 and
-the actual group on the socket. Any allowed client can see all projected
-containers on that engine. Do not share a socket between mutually untrusted
-tenants. The proxy itself holds engine-level privileges. It constructs fixed
-list, filtered container-event and single-ID start-time GET requests. It
-returns a filtered inventory (including network metadata), event evidence
-and Unix seconds, never full Inspect documents. It does not forward client
-headers or arbitrary Docker requests. A proxy without start-time support may
-leave uptime unknown. An invalid lifecycle stream invalidates cached times.
+By default the socket is /var/run/docker.sock. NDM_DOCKER_SOCKET can select an
+absolute local socket. NDM_DOCKER_PROXY takes precedence and selects a read-only
+filtered endpoint. Setting either selected path to an empty value disables access.
+A missing proxy never falls back to the engine. This build does not ship a proxy.
 
 ## Management
 
-On Linux a compatible Agent and Dashboard negotiate management automatically
-when the agent can use the default or configured local Docker socket and
-commands are allowed. This grants no new OS permissions. For read-only access
-use the isolated proxy or set `DisableCommandExecute`. A direct agent retains
-the OS privileges of its socket.
+Use a trusted Agent, Docker daemon and Dashboard. Access to the raw Docker socket
+can grant host privileges. A read-only bind mount of a socket does not limit
+Docker methods. DisableCommandExecute disables Docker control, including Compose
+source reads. Only authorized administrators with a protected Agent connection
+(verified TLS or literal loopback) can request actions. YAML additionally needs
+a direct TLS or local loopback request to the Dashboard.
 
-Control requires **all** of the following at the same time.
+Preview the selected operation and confirm it before the preview expires.
+Start, stop, restart and delete address a single Engine ID. They work independently
+of the Compose plugin. Stops and restarts do not force-kill a slow process.
+Deletion requires an exited container and its name and does not remove volumes.
+Compose may recreate that container later.
 
-* Linux, no proxy variable and an absolute local engine socket.
-* Verified TLS or a literal loopback dashboard connection. Insecure TLS
-  disables control. Keep any reverse proxy and local transport trusted.
-* Command execution permitted locally, current discovery and delta
-  negotiation, a control-capable dashboard, and server-side administrator
-  authorization.
-* A new preview and confirmation for the exact object and operation. A
-  delete also requires the container name and an exited object. No forced
-  removal, volume removal or generic command forwarding is provided.
+For standalone containers the Engine can change restart policy directly.
+Changing a published port recreates the container and discards writable-layer
+changes. Back up first. The editor selects an unambiguous existing host port on
+the default bridge, retaining grouped addresses, other bindings, explicit named
+volumes and bind mounts. Anonymous volumes, ambiguous mappings and configurations
+that cannot be replayed safely are refused.
 
-Apply environment changes by restarting the agent after resolving in-flight
-requests. Old plans are not reusable. Do not interrupt recovery to switch versions.
+## Compose
 
-### Compose files
+The Agent finds the original ordered files and working directory from Engine
+labels. Use trusted local projects, authors and dependencies only. The entire
+selected YAML, including any secrets, is visible to the administrator. Compose
+can resolve references outside the file tree and grant additional host access.
+An existing NDM_COMPOSE_ROOT limits selectable files, not what Compose can do.
 
-Discovery sends only a Compose flag. Start, stop, restart and delete use
-the individual Engine ID and never need a project or CLI. A subsequent
-Compose run may recreate a deleted container.
+Use a system Docker Compose plugin and Docker CLI in /usr/bin or /usr/local/bin.
+The Agent checks service identity with compose config --hash and reads the
+merged service definition with compose config --format json. No plugin means
+no source access or application. The editor selects one local UTF-8 .yml or
+.yaml input at a time, up to 64 files and 64 KiB per file. File access requires
+Linux openat2, trusted ownership and permissions. Links and ambiguous file
+lists are refused.
 
-A command-enabled administrator with access to the server can request the
-original YAML, including **all secrets**, without additional configuration.
-Use only with trusted administrators, engine, project authors, plugins, local
-.env and dependencies. Labels alone cannot establish ownership. Optionally
-restrict access to one local tree with `NDM_COMPOSE_ROOT`. If set, this must
-be a clean absolute directory other than `/`. An empty or invalid value denies
-access. The limit applies to the project file. Compose can resolve external
-references and grant host privileges.
+Confirmation rechecks revisions, atomically replaces the selected file and
+runs compose up for the chosen service without pulling, building or starting
+dependencies. A positive scale or deploy.replicas in the merged configuration
+sets the requested count. Otherwise the existing count is retained, including
+stopped replicas, which may start. Changes to other services are saved only.
+Do not run concurrent deployments. Keep independent backups.
 
-* The editor opens one UTF-8 YAML file at a time, in the order of the
-  project's original `-f` arguments. The selector is an index into the
-  files reported by the engine, never a remote path. Each file must be
-  local, single-link and at most 64 KiB. Up to 64 files are supported.
-  Avoid commas in paths (Compose uses commas as the delimiter).
-* The agent must own each file and its directory. No links, shared writes,
-  single-file bind mounts or extra file attributes. Editing requires write
-  access to the selected file and directory. Reading works on read-only
-  filesystems. A local filesystem and Linux openat2 are required.
-* Install Docker at `/usr/bin/docker` or `/usr/local/bin/docker` with a
-  system Compose plugin. The agent checks project identity with
-  `config --hash` and validates proposed edits using `config -q` in the
-  original project directory. Compose runs with a restricted environment.
-  Without the plugin, a single file with a verifiable literal service can
-  still be read.
-* Confirmation writes **only the selected file** and applies **only the
-  selected service**, including its stopped replicas. The command is
-  `up -d --no-deps --no-build --pull never --scale SERVICE=N --wait -- SERVICE`
-  where N is the existing replica count. A new image must already be local.
-  Changes to other services and any new scale settings are saved for a
-  later project deployment. Review the whole change, especially shared
-  settings, volumes and environment references. Recreating containers may
-  discard their writable layers.
-
-Exclude other writers. Advisory locks and a file revision cannot make the
-Engine and atomic file replacement transactional. Replacement preserves
-owner, group and mode. The original is kept in memory for verified recovery
-during this operation only. Maintain an independent backup before editing.
-
-### Verification and recovery
-
-Allow for a 7-second request limit, up to 5 seconds of read-only stop
-verification and up to 12 seconds of health verification. After confirmation
-checks the forward work window is 24 seconds within a 36-second total
-budget. An existing outer deadline can shorten these windows. A longer
-health start period can leave an operation unresolved. Stops request graceful
-exit only. The engine may still be stopping after an HTTP timeout.
-
-* `done` reports confirmed completion. `reverted` reports a verified return
-  to the previous service configuration. `refused` and `conflict` require checking eligibility
-  or requesting a new preview.
-* On `uncertain`, a timeout or a missing response, **do not resubmit**.
-  Suspend other writers. Compare the original full ID, current name and ID,
-  any retained `ndm-<first 24 old ID characters>` object, running state,
-  health, image, volume bindings, ports and restart policy against
-  the preview and the project file. Preserve both objects and any volumes
-  until the intended state is confirmed. An ambiguous result may leave the
-  proposed file in place. Restore consistency under exclusive local control
-  before making a fresh plan or rolling back binaries.
+A reverted result means recovery was checked. If a response is missing, times
+out or is uncertain, inspect the file, containers, health, ports and mounts
+before retrying. A partially replaced project may require manual recovery.
+Do not delete a retained previous container until the new one is verified.

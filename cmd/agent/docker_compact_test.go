@@ -18,7 +18,7 @@ func TestDockerCompact(t *testing.T) {
 	var s dockerSender
 	now := time.Now()
 	data := s.sample(rows, now, false).Data
-	if !strings.Contains(data, "^0") || rows[1] != b {
+	if strings.Count(data, "repo:2") != 2 || rows[1] != b {
 		t.Fatal(data)
 	}
 	updated := b

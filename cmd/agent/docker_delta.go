@@ -62,26 +62,6 @@ type dockerSender struct {
 	failed     bool
 }
 
-// A ^ prefix is outside Docker's image alphabet. References are local to one
-// vector and never survive a reconnect, removal or stream ownership change.
-func packImages(rows []dockerdiscovery.Container) *[]dockerdiscovery.Container {
-	seen := make(map[string]int, len(rows))
-	out := rows
-	copied := false
-	for i, r := range rows {
-		k := r.Image
-		if j, found := seen[k]; found {
-			if !copied {
-				out = append([]dockerdiscovery.Container(nil), rows...)
-				copied = true
-			}
-			out[i].Image = "^" + strconv.Itoa(j)
-		} else {
-			seen[k] = i
-		}
-	}
-	return &out
-}
 func (s *dockerSender) change(frame *dockerFrame, prev, r dockerdiscovery.Container) {
 	edit := dockerEdit{Name: r.Name, State: r.State, Health: r.Health}
 	prev.Name, prev.State, prev.Health = r.Name, r.State, r.Health
@@ -114,7 +94,7 @@ func (s *dockerSender) sample(rows []dockerdiscovery.Container, now time.Time, f
 			}
 		}
 		if s.last == nil || force || now.Sub(s.fullAt) >= time.Hour {
-			frame.Full = packImages(rows)
+			frame.Full = &rows
 		} else {
 			byID := make(map[string]int, len(s.last))
 			for i, r := range s.last {
@@ -141,9 +121,6 @@ func (s *dockerSender) sample(rows []dockerdiscovery.Container, now time.Time, f
 func (s *dockerSender) encode(frame dockerFrame, rows []dockerdiscovery.Container, now time.Time) *pb.TaskResult {
 	var data []byte
 	if rows != nil {
-		if len(frame.Upsert) > 1 {
-			frame.Upsert = *packImages(frame.Upsert)
-		}
 		// Include a clock reference only in reports carrying start times or event evidence.
 		for _, row := range rows {
 			if row.Started != 0 || row.Restarts != "" || row.Crash {
@@ -159,7 +136,7 @@ func (s *dockerSender) encode(frame dockerFrame, rows []dockerdiscovery.Containe
 		}
 		data, _ = json.Marshal(frame)
 		if len(data) > 512<<10 {
-			frame = dockerFrame{Full: packImages(rows), Sampled: frame.Sampled, Epoch: s.epoch}
+			frame = dockerFrame{Full: &rows, Sampled: frame.Sampled, Epoch: s.epoch}
 			data, _ = json.Marshal(frame)
 		}
 	}

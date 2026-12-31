@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -34,46 +33,25 @@ func startDoc(id string, stamp int64) string {
 	return fmt.Sprintf(`{"Id":%q,"State":{"Running":true,"Status":"running","StartedAt":%q},"Config":{"Env":["PRIVATE"]},"Mounts":[{"Source":"PRIVATE"}]}`, id, time.Unix(stamp, 123456789).UTC().Format(time.RFC3339Nano))
 }
 
-func TestDockerStartProxyAndValidation(t *testing.T) {
+func TestDockerStartValidation(t *testing.T) {
 	id := strings.Repeat("a", 64)
-	var calls atomic.Int32
 	var data atomic.Value
 	data.Store(startDoc(id, 200))
 	raw := startSocket(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
 		if r.Method != "GET" || r.RequestURI != "/containers/"+id+"/json" || r.Header.Get("Cookie") != "" {
 			t.Error("forwarded request")
 		}
 		fmt.Fprint(w, data.Load())
 	}))
-	h := Proxy(raw)
-	proxy := startSocket(t, h)
-	check := func(method, path string, status int, want string) {
-		r := httptest.NewRequest(method, path, nil)
-		r.Host = "docker"
-		r.Header.Set("Cookie", "PRIVATE")
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, r)
-		if w.Code != status || w.Body.String() != want || w.Header().Get("Cache-Control") != "no-store" {
-			t.Fatalf("%d %s", w.Code, w.Body.String())
-		}
-	}
-	for _, path := range []string{"/containers/" + id + "/json", startPath + "name", startPath + id[:12], startPath + id + "?", startPath + id + "/json", startPath + "%61" + id[1:], startPath + strings.ToUpper(id)} {
-		check("GET", path, 403, "")
-	}
-	check("POST", startPath+id, 403, "")
-	if calls.Load() != 0 {
-		t.Fatal("blocked request reached engine")
-	}
-	check("GET", startPath+id, 200, "200\n")
-	v, _ := readStart(t.Context(), proxy, id, true)
-	if v != 200 {
+	if v, _ := readStart(t.Context(), raw, id, false); v != 200 {
 		t.Fatal(v)
 	}
 	doc := startDoc(id, 200)
 	for _, bad := range []string{startDoc(strings.Repeat("b", 64), 200), startDoc(id, 0), startDoc(id, time.Now().Unix()+1), doc + "{}", strings.Replace(doc, "running", "exited", 1), strings.Replace(doc, "true", "false", 1), strings.Replace(doc, "1970", "xxxx", 1), doc + strings.Repeat(" ", 1<<20)} {
 		data.Store(bad)
-		check("GET", startPath+id, 502, "")
+		if v, _ := readStart(t.Context(), raw, id, false); v != 0 {
+			t.Fatal("invalid inspect was accepted")
+		}
 	}
 }
 
